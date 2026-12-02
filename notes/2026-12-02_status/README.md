@@ -45,9 +45,12 @@ Found on the way, and mended the same evening:
   core; `CraterColumns.radiance` has no band; a folded facet makes `ViewFactors.visible`'s rows sum over 1 with
   no warning; both roughness models are concave craters, and the difference with Shimaki et al.'s thermal inertia
   for Ryugu (225 against 400 to 500) is read as the kind of roughness, which is not tested.
-- From the paper (`~/projects/paper-tpm/CHANGES.md`): with the albedo's law a facet absorbs `1 - A(i)` of the
-  sunlight and scatters `A0` of it, so the two do not add up to one; equation (29) puts the craters' mean
-  radiosity into the exchange between facets, where the engine sends what a flat facet would.
+- From the paper (`~/projects/paper-tpm/CHANGES.md`): equation (29) puts the craters' mean radiosity into the
+  exchange between facets, where the engine sends what a flat facet would. (Its other remark, that with the
+  albedo's law a facet absorbed `1 - A(i)` of the sunlight and scattered `A0` of it, was **mended the same
+  evening** at the user's word, "we dont limit ourself to convex bodies": the exchange scatters the direct
+  sunlight by the albedo at its incidence, on the CPU and the GPU;
+  `notes/2026-12-02_tpm_open_items/`, the section on the albedo.)
 - From the Moon (`notes/2026-12-02_moon_heat1d_diviner/`): the lunar scripts take the sunlight at the start of a
   step, 2.1 K off just after sunrise at 2,400 steps a day (night, noon and the means within 0.03 K).
 - The machine: a parallel agent of mine started six runs at once in the evening and starved another session's

@@ -66,7 +66,7 @@ class ViewFactors:
         """`sum_j F_ij x_j` for every row."""
         ...
 
-def absorbed(factors: object, albedo: object, emissivity: object, incident: object | None = ..., temperature: object | None = ..., bounces: int = ..., tolerance: float = ...) -> tuple[numpy.ndarray, numpy.ndarray]:
+def absorbed(factors: object, albedo: object, emissivity: object, incident: object | None = ..., temperature: object | None = ..., bounces: int = ..., tolerance: float = ..., incident_albedo: object | None = ...) -> tuple[numpy.ndarray, numpy.ndarray]:
     """What every facet absorbs from the others (W/m2): the sunlight they
     scatter and their thermal radiation, with the reflections.
 
@@ -86,6 +86,12 @@ def absorbed(factors: object, albedo: object, emissivity: object, incident: obje
     `n - 1` reflections more, and `bounces=0` follows them until a pass
     changes no radiosity by more than `tolerance` times the largest
     source.
+
+    `incident_albedo`: each facet's albedo for the direct sunlight, where
+    it is not `albedo`: with an albedo that grows with the Sun's angle of
+    incidence (`albedo_incidence`), `core.albedo_at(cosi, prop)`. The
+    facet then scatters to the others what `core.insolation` says it
+    does not absorb, and the two add up to the sunlight it receives.
     """
     ...
 

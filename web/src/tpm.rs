@@ -517,6 +517,11 @@ pub fn function(name: &str, args: &js_sys::Array) -> Result<Option<JsValue>, Str
             let flux = with_thermal(&a(2), |thermal| core::insolation(dau, cosi.view(), lit.as_ref().map(|l| l.view()), thermal).map_err(value_error))?;
             out_f32(&flux.to_vec())
         }
+        "albedo_at" => {
+            let cosi = Array1::from(f32s(&a(0), "cosi")?);
+            let albedo = with_thermal(&a(1), |thermal| core::albedo_at(cosi.view(), thermal).map_err(value_error))?;
+            out_f32(&albedo.to_vec())
+        }
         "ground_graded_depths" => out_f32(&Ground::graded_depths(flt(0, "dz")?, flt(1, "depth")?, flt(2, "ratio")?).map_err(value_error)?),
         "ground_graded_with" => {
             let p = props(&a(0))?;
@@ -843,7 +848,8 @@ pub fn function(name: &str, args: &js_sys::Array) -> Result<Option<JsValue>, Str
             with::<exchange::ViewFactors, JsValue>(int(0, "factors")?, |f| {
                 let n = f.rows();
                 let (albedo, emissivity) = (spread(&a(1), n, "albedo")?, spread(&a(2), n, "emissivity")?);
-                let got = exchange::absorbed(f, &albedo, &emissivity, incident.as_deref(), temperature.as_deref(), bounces).map_err(value_error)?;
+                let direct = some(&a(7), |v| spread(v, n, "incident_albedo"))?;
+                let got = exchange::absorbed_with(f, &albedo, &emissivity, incident.as_deref(), direct.as_deref(), temperature.as_deref(), bounces).map_err(value_error)?;
                 Ok(list([out_f32(&got.scattered), out_f32(&got.thermal)]))
             })?
         }

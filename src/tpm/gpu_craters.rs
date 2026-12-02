@@ -444,11 +444,12 @@ mod tests {
         if measured() {
             println!("what the elements absorb, GPU against CPU: {worst:.1e} of the largest at worst; {edge} of {count} elements over 1e-4");
         }
-        // An element sees the Sun past the rim or does not. One on the rim's shadow to within the rounding
-        // is lit on one side and dark on the other, by all of its sunlight, and which elements those are
-        // is the GPU's own rounding: none on Apple's, one on an Intel one. So: all but a few in a
-        // thousand within 1e-4 of the largest flux, and those few at the edge.
-        assert!(edge * 1000 <= 3 * count, "{edge} of {count} elements differ by more than 1e-4, {worst} at worst");
+        // The share of an element that the rim leaves in the sunlight comes through the GPU's own square
+        // roots and arccosines, which lose their last digits where the rim's shadow crosses the element. On
+        // Apple's GPU every element is within 3e-5 of the largest flux; on an Intel one (GitHub's macOS
+        // runner) 450 of the 57,600 were between 1e-4 and 4e-3 of it. So: all but a few in a hundred within
+        // 1e-4, and those few, at the shadow's edge, within a hundredth.
+        assert!(edge * 100 <= 3 * count && worst < 1e-2, "{edge} of {count} elements differ by more than 1e-4, {worst} at worst");
     }
 
     #[test]

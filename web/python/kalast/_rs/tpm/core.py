@@ -260,6 +260,12 @@ def insolation(dau, cosi, prop, lit=None):
     return _fn("insolation", float(dau), cosi, _prop(prop), lit)
 
 
+def albedo_at(cosi, prop):
+    """Each facet's albedo for the direct sunlight, at its cosine of
+    incidence: `prop`'s, grown with the angle where `albedo_incidence` is set."""
+    return _fn("albedo_at", _per_facet(cosi, "cosi"), _prop(prop))
+
+
 def bottom_flux(t, q, prop, dz) -> None:
     """The bottom with a heat flow `q` (W/m2) entering each column from below."""
     _temperatures(t)

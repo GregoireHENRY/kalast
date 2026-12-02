@@ -816,8 +816,12 @@ impl GpuExchange {
 
     /// `(scattered, thermal)`: what every facet absorbs of the sunlight the
     /// others scatter and of their thermal radiation (W/m2). Blocking.
-    #[pyo3(signature = (incident=None, temperature=None, bounces=0, tolerance=1.0e-6))]
-    #[allow(clippy::type_complexity)]
+    /// `incident_albedo`, one a facet: its albedo for the direct sunlight
+    /// where it is not its albedo (`core.albedo_at(cosi, prop)` with an
+    /// albedo that grows with the Sun's angle of incidence), as
+    /// `kalast.tpm.exchange.absorbed` takes it.
+    #[pyo3(signature = (incident=None, temperature=None, bounces=0, tolerance=1.0e-6, incident_albedo=None))]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn absorbed<'py>(
         &self,
         py: Python<'py>,
@@ -825,14 +829,17 @@ impl GpuExchange {
         temperature: Option<&Bound<'py, PyAny>>,
         bounces: usize,
         tolerance: crate::Float,
+        incident_albedo: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(pyo3::Bound<'py, numpy::PyArray1<crate::Float>>, pyo3::Bound<'py, numpy::PyArray1<crate::Float>>)> {
         use crate::tpm::core::py::{per_facet, value_error};
         let incident = incident.map(|v| per_facet(v, "incident")).transpose()?;
+        let incident_albedo = incident_albedo.map(|v| per_facet(v, "incident_albedo")).transpose()?;
         let temperature = temperature.map(|v| per_facet(v, "temperature")).transpose()?;
         let got = self
             .inner
-            .absorbed(
+            .absorbed_with(
                 incident.as_ref().map(|v| v.as_slice().unwrap()),
+                incident_albedo.as_ref().map(|v| v.as_slice().unwrap()),
                 temperature.as_ref().map(|v| v.as_slice().unwrap()),
                 crate::tpm::exchange::Bounces { most: bounces, tolerance },
             )

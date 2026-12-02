@@ -10,6 +10,10 @@
 //! thermal:  J_i = e_i sigma T_i^4 + (1 - e_i) sum_j F_ij J_j       1 - e what it reflects, by Kirchhoff's law
 //! ```
 //!
+//! Where the albedo grows with the Sun's angle of incidence (`Laws::albedo_at`), the direct sunlight is scattered
+//! by the albedo at that angle, `A_i(i) S_i` in place of `A_i S_i` (`absorbed_with`): the share of it the facet
+//! does not absorb. What arrives from the other facets comes from every side, and keeps the albedo `A_i`.
+//!
 //! and the facet absorbs `(1 - A_i) sum_j F_ij J_j` of the first and `e_i sum_j F_ij J_j` of the second. These are
 //! the equations of Lagerros (1998, his 3 to 6) and of Rozitis & Green (2011, their 18 to 20) on the facets of a
 //! mesh. The sums are taken over every facet of every body, so that what one body scatters to the other and back
@@ -455,8 +459,26 @@ pub fn absorbed(
     temperature: Option<&[Float]>,
     bounces: Bounces,
 ) -> Result<Absorbed> {
+    absorbed_with(factors, albedo, emissivity, incident, None, temperature, bounces)
+}
+
+/// `absorbed`, with each facet's albedo for the direct sunlight given apart, `incident_albedo`: where the albedo
+/// grows with the Sun's angle of incidence (`core::albedo_at`), a facet scatters `A(i)` of the sunlight falling on
+/// it, which is what it does not absorb of it (`core::insolation`), and `albedo` of what the other facets send,
+/// which comes from every side. So the sunlight a facet receives is absorbed or scattered, whatever the body's
+/// shape. Left out, it is `albedo`.
+pub fn absorbed_with(
+    factors: &ViewFactors,
+    albedo: &[Float],
+    emissivity: &[Float],
+    incident: Option<&[Float]>,
+    incident_albedo: Option<&[Float]>,
+    temperature: Option<&[Float]>,
+    bounces: Bounces,
+) -> Result<Absorbed> {
     let n = factors.rows();
     check(factors, albedo, emissivity, incident, temperature, bounces)?;
+    check_incident_albedo(incident_albedo, n)?;
 
     let part = |source: Option<Vec<f64>>, reflects: Vec<f64>, absorbs: Vec<f64>, name: &str| -> Result<(Vec<Float>, usize)> {
         let Some(source) = source else { return Ok((vec![0.0; n], 0)) };
@@ -466,8 +488,9 @@ pub fn absorbed(
     };
     let wide = |v: &[Float]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
     let (a, e) = (wide(albedo), wide(emissivity));
+    let direct = incident_albedo.map(wide).unwrap_or_else(|| a.clone());
     let (scattered, scattered_bounces) = part(
-        incident.map(|s| s.iter().zip(&a).map(|(&s, a)| a * s as f64).collect()),
+        incident.map(|s| s.iter().zip(&direct).map(|(&s, a)| a * s as f64).collect()),
         a.clone(),
         a.iter().map(|a| 1.0 - a).collect(),
         "scattered sunlight",
@@ -479,6 +502,18 @@ pub fn absorbed(
         "thermal radiation",
     )?;
     Ok(Absorbed { scattered, thermal, scattered_bounces, thermal_bounces })
+}
+
+/// An albedo for the direct sunlight: one a facet, from 0 to 1.
+pub(super) fn check_incident_albedo(incident_albedo: Option<&[Float]>, n: usize) -> Result<()> {
+    let Some(v) = incident_albedo else { return Ok(()) };
+    if v.len() != n {
+        bail!("{} albedos for the direct sunlight for {n} facets", v.len());
+    }
+    match v.iter().position(|x| !(0.0..=1.0).contains(x)) {
+        Some(i) => bail!("facet {i}: an albedo for the direct sunlight of {}", v[i]),
+        None => Ok(()),
+    }
 }
 
 /// What `absorbed` refuses, on the CPU and on the GPU alike.
@@ -738,8 +773,14 @@ pub(crate) mod py {
     /// `n - 1` reflections more, and `bounces=0` follows them until a pass
     /// changes no radiosity by more than `tolerance` times the largest
     /// source.
+    ///
+    /// `incident_albedo`: each facet's albedo for the direct sunlight, where
+    /// it is not `albedo`: with an albedo that grows with the Sun's angle of
+    /// incidence (`albedo_incidence`), `core.albedo_at(cosi, prop)`. The
+    /// facet then scatters to the others what `core.insolation` says it
+    /// does not absorb, and the two add up to the sunlight it receives.
     #[pyfunction]
-    #[pyo3(signature = (factors, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1.0e-6))]
+    #[pyo3(signature = (factors, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1.0e-6, incident_albedo=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn absorbed<'py>(
         py: Python<'py>,
@@ -750,17 +791,20 @@ pub(crate) mod py {
         temperature: Option<&Bound<'py, PyAny>>,
         bounces: usize,
         tolerance: Float,
+        incident_albedo: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyArray1<Float>>, Bound<'py, PyArray1<Float>>)> {
         let n = factors.inner.rows();
         let albedo = spread(albedo, n, "albedo")?;
         let emissivity = spread(emissivity, n, "emissivity")?;
         let incident = incident.map(|v| per_facet(v, "incident")).transpose()?;
+        let incident_albedo = incident_albedo.map(|v| spread(v, n, "incident_albedo")).transpose()?;
         let temperature = temperature.map(|v| per_facet(v, "temperature")).transpose()?;
-        let got = super::absorbed(
+        let got = super::absorbed_with(
             &factors.inner,
             &albedo,
             &emissivity,
             incident.as_ref().map(|v| v.as_slice().unwrap()),
+            incident_albedo.as_deref(),
             temperature.as_ref().map(|v| v.as_slice().unwrap()),
             Bounces { most: bounces, tolerance },
         )
@@ -983,6 +1027,34 @@ mod tests {
             }
             assert!((kept / entered - 1.0).abs() < 2.0e-5, "albedo {a}: {kept} of {entered}");
         }
+        // With an albedo that grows with the Sun's angle of incidence, a facet scatters of the direct sunlight
+        // what it does not absorb of it, its albedo at that angle, and of what the others send its albedo at
+        // normal incidence: all of the light is still absorbed. Scattered by the albedo at normal incidence,
+        // as before, the box would lose what the two albedos differ by.
+        use crate::tpm::core::Laws;
+        let laws = Laws { albedo: Laws::MOON_ALBEDO, ..Laws::NONE };
+        let a0: Float = 0.12;
+        let cosi: Vec<Float> = (0..n).map(|i| [1.0, 0.6, 0.3, 0.1][i % 4]).collect();
+        let direct: Vec<Float> = cosi.iter().map(|&c| laws.albedo_at(a0, c)).collect();
+        assert!(direct[0] == a0 && direct[3] > 2.0 * a0, "{direct:?}");
+        let mut sun = vec![0.0; n];
+        (sun[0], sun[5], sun[7]) = (900.0, 300.0, 120.0);
+        let albedo = vec![a0; n];
+        let entered: f64 = (0..n).map(|i| area[i] * sun[i] as f64).sum();
+        let kept = |scattered: &[Float]| -> f64 { (0..n).map(|i| area[i] * ((1.0 - direct[i] as f64) * sun[i] as f64 + scattered[i] as f64)).sum() };
+        let with = absorbed_with(&factors, &albedo, &vec![0.9; n], Some(&sun), Some(&direct), None, Bounces { most: 0, tolerance: 1.0e-10 }).unwrap();
+        let without = absorbed(&factors, &albedo, &vec![0.9; n], Some(&sun), None, Bounces { most: 0, tolerance: 1.0e-10 }).unwrap();
+        if measured() {
+            println!("closed box with the albedo's law: {:.4} W absorbed of {entered:.4} W; scattered by the albedo at normal incidence {:.4} W", kept(&with.scattered), kept(&without.scattered));
+        }
+        assert!((kept(&with.scattered) / entered - 1.0).abs() < 2.0e-5, "{} of {entered}", kept(&with.scattered));
+        assert!(kept(&without.scattered) / entered < 0.99, "the test tells the two apart: {}", kept(&without.scattered) / entered);
+        // its own albedo given as the direct one is the same as none given
+        let same = absorbed_with(&factors, &albedo, &vec![0.9; n], Some(&sun), Some(&albedo), None, Bounces { most: 0, tolerance: 1.0e-10 }).unwrap();
+        assert_eq!(same, without);
+        assert!(absorbed_with(&factors, &albedo, &vec![0.9; n], Some(&sun), Some(&direct[..3]), None, Bounces::default()).is_err());
+        assert!(absorbed_with(&factors, &albedo, &vec![0.9; n], Some(&sun), Some(&vec![1.2; n]), None, Bounces::default()).is_err());
+
         // a cavity that absorbs nothing never settles, and says so
         let err = absorbed(&factors, &vec![1.0; n], &vec![0.9; n], Some(&sun), None, Bounces::default()).unwrap_err();
         assert!(err.to_string().contains("did not settle"), "{err}");

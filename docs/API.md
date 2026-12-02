@@ -1664,6 +1664,7 @@ while app.running:
 | `solar_bc(t, dau, cosi, prop, dz)` | each surface temperature solved for `S (1-A) max(cos i, 0) / dau^2 = e sigma T0^4 - k dT/dz`: the sunlight absorbed, radiated, and conducted into the column. `dau` in AU, `cosi` one per facet, `dz` the layer thickness (m) |
 | `flux_bc(t, flux, prop, dz)` | the same balance from the flux each facet absorbs, `flux` in W/m2, one per facet: `Q = e sigma T0^4 - k dT/dz`. For what a surface absorbs besides the direct sunlight -- sunlight scattered by other surfaces, their thermal radiation -- added to `radiation_sun(dau, cosi, albedo)`. `solar_bc` is this for the sunlight alone. A flux that is negative or not finite is an error |
 | `insolation(dau, cosi, prop, lit=None)` | the sunlight each facet absorbs (W/m2), `S (1-A) max(cos i, 0) lit / dau^2`, `lit` each facet's lit share where something shadows it: what `solar_bc` balances, for `flux_bc` or `Stepper.step` once a script has added what the surface receives from others. `A` is the albedo of `prop`, at the facet's incidence where `albedo_incidence` is set |
+| `albedo_at(cosi, prop)` | each facet's albedo for the direct sunlight at its cosine of incidence: the albedo, grown with the angle where `albedo_incidence` is set. What the facet scatters of the sunlight falling on it: `exchange.absorbed(..., incident_albedo=...)` |
 | `bottom_adiabatic(t)` | no heat through the base: the last layer at the temperature of the one above |
 | `bottom_flux(t, q, prop, dz)` | a heat flow `q` (W/m2) through the base, from below: `t[-1] = t[-2] + q dz / k`. `q = 0` is `bottom_adiabatic`. The Moon's is 0.018 W/m2. On the GPU: `GpuTpm.set_bottom_flux(q, spacing)`, once |
 | `heat_conduction(t, prop, dt, dz)` | one explicit step of `dt` (s) through each column's interior, layers `dz` apart |
@@ -1814,10 +1815,30 @@ incidence `i`, `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`
 (Keihm 1984; Hayne et al. 2017): `(0.06, 0.25)` for the Moon, whose albedo of
 0.12 at normal incidence is 0.18 at 45 degrees and 0.85 at the horizon. It is
 read where the sunlight is computed from the Sun's direction: `solar_bc`,
-`insolation`, and `GpuStepper.step_sun` and `insolate`. What facets send to
-one another (`kalast.tpm.exchange`) and the craters of a rough surface take
-the albedo at normal incidence, and the exchange inside the GPU's loop
-refuses a body with the law.
+`insolation`, and `GpuStepper.step_sun` and `insolate`.
+
+What a facet does not absorb of the sunlight it scatters, to the facets that
+see it, so the exchange takes the same albedo for the direct sunlight:
+`core.albedo_at(cosi, prop)` gives it, one a facet, and
+`exchange.absorbed(..., incident_albedo=...)` scatters the sunlight by it.
+What arrives from the other facets comes from every side and keeps the
+albedo at normal incidence, absorbed and scattered alike. So the light a body
+receives is absorbed or scattered, whatever its shape: let into a closed box
+it is all absorbed, where 12 % of it went missing with the direct sunlight
+scattered by the albedo at normal incidence.
+
+```python
+cosi = ...                                            # each facet's cosine of incidence
+sunlight = SOLAR_CONSTANT * numpy.clip(cosi, 0, None) * lit / dau**2
+scattered, thermal = exchange.absorbed(vf, prop.albedo, prop.emissivity, incident=sunlight, temperature=t[0],
+                                       incident_albedo=core.albedo_at(cosi, prop))
+flux = core.insolation(dau, cosi, prop, lit=lit) + scattered + thermal
+```
+
+Inside the GPU's loop the exchange does the same by itself: it takes what a
+facet scatters as the sunlight falling on it less what it absorbs, both
+written by `insolate`. Inside a crater of a rough surface the albedo is the
+one at normal incidence.
 
 The Moon's regolith is also denser and more conductive with depth. A graded
 ground takes such a material by depth:

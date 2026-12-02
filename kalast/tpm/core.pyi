@@ -397,6 +397,16 @@ def insolation(dau: float, cosi: numpy.ndarray, prop: Properties | Ground, lit: 
     from others, then `flux_bc` or `Stepper.step`.
     """
     ...
+def albedo_at(cosi: numpy.ndarray, prop: Properties | Ground) -> numpy.ndarray:
+    """Each facet's albedo for the direct sunlight, at its cosine of
+    incidence `cosi`: the albedo of `prop` (one `Properties`, or a
+    `Ground` for each facet's own), grown with the angle where
+    `albedo_incidence` is set, the albedo itself where it is not. The
+    share of the sunlight falling on a facet that the facet scatters to
+    the others: `exchange.absorbed(..., incident_albedo=albedo_at(cosi,
+    prop))`, beside `insolation`, which gives what it absorbs of it.
+    """
+    ...
 def bottom_flux(t: numpy.ndarray, q: float, prop: Properties | Ground, dz: float) -> None:
     """The bottom with a heat flow, every facet at once: `q` (W/m2) enters
     the base of each column from below -- `t[-1] = t[-2] + q dz / k`, the

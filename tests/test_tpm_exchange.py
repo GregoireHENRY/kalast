@@ -22,7 +22,7 @@ import sys
 import numpy
 from scipy import sparse
 
-from kalast.tpm import exchange, heating
+from kalast.tpm import core, exchange, heating, properties
 from kalast.util import STEFAN_BOLTZMANN
 
 failures: list[str] = []
@@ -97,6 +97,29 @@ for e in (1.0, 0.9, 0.3):
     _, thermal = exchange.absorbed(box, 0.1, e, temperature=numpy.full(12, 280.0), tolerance=1e-9)
     check(f"isothermal box, emissivity {e}: absorbs what it emits", numpy.allclose(thermal, e * black, rtol=1e-5),
           f"{thermal.mean():.3f} against {e * black:.3f} W/m2")
+
+# 2b. light let into the box, with an albedo that grows with the Sun's angle of incidence: what a facet does not
+# absorb of the direct sunlight is what it scatters to the others, so the box absorbs all of it.
+moon = properties.Properties(albedo=0.12, emissivity=0.9, density=1500.0, heat_capacity=600.0, thermal_inertia=50.0)
+moon.albedo_incidence = (0.06, 0.25)
+cosi = numpy.array([1.0, 0.6, 0.3, 0.1] * 3)
+direct = core.albedo_at(cosi, moon)
+check("the albedo at the Sun's incidence", direct[0] == numpy.float32(0.12) and direct[3] > 0.24 and numpy.array_equal(
+    core.albedo_at(cosi, properties.Properties(albedo=0.3, emissivity=0.9, density=1.0, heat_capacity=1.0, thermal_inertia=1.0)), numpy.full(12, 0.3, direct.dtype)), f"{direct[:4]}")
+light = numpy.zeros(12)
+light[[0, 5, 7]] = (900.0, 300.0, 120.0)
+triangles = numpy.array(faces, dtype=numpy.float64)
+area = 0.5 * numpy.linalg.norm(numpy.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
+entered = float((area * light).sum())
+with_law, _ = exchange.absorbed(box, 0.12, 0.9, incident=light, incident_albedo=direct, tolerance=1e-10)
+as_before, _ = exchange.absorbed(box, 0.12, 0.9, incident=light, tolerance=1e-10)
+kept = float((area * ((1.0 - direct) * light + with_law)).sum())
+lost = float((area * ((1.0 - direct) * light + as_before)).sum())
+check("with the albedo's law the box absorbs all the light let in", abs(kept / entered - 1.0) < 2e-5 and lost / entered < 0.99,
+      f"{kept:.2f} W of {entered:.2f} W; scattered by the albedo at normal incidence {lost:.2f} W")
+check("an albedo for the direct sunlight is one a facet, from 0 to 1", raises(
+    ValueError, lambda: exchange.absorbed(box, 0.12, 0.9, incident=light, incident_albedo=direct[:5]), "direct sunlight")
+    and raises(ValueError, lambda: exchange.absorbed(box, 0.12, 0.9, incident=light, incident_albedo=1.5), "direct sunlight"))
 
 # 3. the three ways to build the factors, and the refusals
 data, indices, indptr = box.csr()

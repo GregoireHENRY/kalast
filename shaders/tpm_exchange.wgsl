@@ -3,8 +3,11 @@
 // The view factors are compressed sparse rows; one thread a facet sums its
 // own row. The radiation leaving a facet, its radiosity, is
 //
-//   visible:  J = A (S + F J)                 S the sunlight falling on it
+//   visible:  J = A_d S + A F J               S the sunlight falling on it, A_d its albedo for that sunlight
 //   thermal:  J = e sigma T^4 + (1 - e) F J
+//
+// `A_d S`, what the facet scatters of the direct sunlight, is given: `A S`, or with an albedo that grows with
+// the Sun's angle of incidence, what the facet does not absorb of it.
 //
 // found by substitution: `source` writes the sources, each `bounce` reads the
 // radiosity of the pass before and writes the next (the two arrays change
@@ -29,7 +32,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read> value: array<f32>;
 // Two a facet: albedo, emissivity.
 @group(0) @binding(4) var<storage, read> props: array<f32>;
-// Two a facet: the sunlight falling on it (W/m2), its temperature (K).
+// Two a facet: the direct sunlight it scatters (W/m2), its temperature (K).
 @group(0) @binding(5) var<storage, read> given: array<f32>;
 // Two a facet: the radiosity in the visible and in the thermal infrared.
 @group(0) @binding(6) var<storage, read> before: array<f32>;
@@ -40,7 +43,7 @@ struct Params {
 fn sources(f: u32) -> vec2<f32> {
     let t = given[2u * f + 1u];
     let t2 = t * t;
-    return vec2<f32>(props[2u * f] * given[2u * f], props[2u * f + 1u] * params.sigma * t2 * t2);
+    return vec2<f32>(given[2u * f], props[2u * f + 1u] * params.sigma * t2 * t2);
 }
 
 /// `sum_j F_fj J_j`, for the two radiosities.

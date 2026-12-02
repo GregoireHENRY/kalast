@@ -1006,6 +1006,26 @@ pub fn solar_bc<'a>(
     })
 }
 
+/// Each facet's albedo for the direct sunlight, `A(i)` at its cosine of
+/// incidence `cosi`: the albedo of `thermal`, with its `laws` where they make
+/// it grow with the angle (`Laws::albedo_at`), the albedo itself without.
+/// It is the share of the sunlight falling on a facet that the facet
+/// scatters, what `insolation` leaves of it: for `exchange::absorbed_with`,
+/// so that the two shares add up to one for a body of any shape.
+pub fn albedo_at<'a>(cosi: ArrayView1<'_, Float>, thermal: impl Into<Thermal<'a>>) -> Result<Array1<Float>> {
+    let facets = cosi.len();
+    let thermal = thermal.into();
+    let laws = thermal.laws();
+    let albedo = match &thermal {
+        Thermal::Body(p) => ArrayView1::from(std::slice::from_ref(&p.albedo)),
+        Thermal::Ground(g) => g.albedo,
+    };
+    if albedo.len() != facets && albedo.len() != 1 {
+        bail!("{} albedos for {facets} cosines of incidence", albedo.len());
+    }
+    Ok(Array1::from_shape_fn(facets, |i| laws.albedo_at(if albedo.len() == 1 { albedo[0] } else { albedo[i] }, cosi[i])))
+}
+
 /// What each facet absorbs of the direct sunlight (W/m2),
 ///
 /// ```text
@@ -1909,6 +1929,27 @@ use pyo3::prelude::*;
             super::insolation(dau, cosi.view(), lit, &*prop.inner.borrow())
         };
         Ok(flux.map_err(value_error)?.into_pyarray(py))
+    }
+
+    /// Each facet's albedo for the direct sunlight, at its cosine of
+    /// incidence `cosi`: the albedo of `prop` (one `Properties`, or a
+    /// `Ground` for each facet's own), grown with the angle where
+    /// `albedo_incidence` is set, the albedo itself where it is not. The
+    /// share of the sunlight falling on a facet that the facet scatters to
+    /// the others: `exchange.absorbed(..., incident_albedo=albedo_at(cosi,
+    /// prop))`, beside `insolation`, which gives what it absorbs of it.
+    #[cfg_attr(feature = "python", pyfunction)]
+    #[cfg_attr(feature = "python", pyo3(signature = (cosi: "numpy.ndarray", prop: "Properties | Ground") -> "numpy.ndarray"))]
+    pub fn albedo_at<'py>(py: Python<'py>, cosi: &Bound<'py, PyAny>, prop: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray1<Float>>> {
+        let cosi = per_facet(cosi, "cosi")?;
+        let albedo = if let Ok(g) = prop.extract::<PyRef<'_, Ground>>() {
+            let arrays = g.readonly(py)?;
+            super::albedo_at(cosi.view(), arrays.view())
+        } else {
+            let prop = body(prop)?;
+            super::albedo_at(cosi.view(), &*prop.inner.borrow())
+        };
+        Ok(albedo.map_err(value_error)?.into_pyarray(py))
     }
 
     /// The adiabatic bottom, every facet at once: no heat through the base

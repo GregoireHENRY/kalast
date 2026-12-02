@@ -180,6 +180,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyadd_f!(core, crate::tpm::core::py::solar_bc);
     pyadd_f!(core, crate::tpm::core::py::flux_bc);
     pyadd_f!(core, crate::tpm::core::py::insolation);
+    pyadd_f!(core, crate::tpm::core::py::albedo_at);
     pyadd_f!(core, crate::tpm::core::py::bottom_flux);
     pyadd_f!(core, crate::tpm::core::py::bottom_adiabatic);
     pyadd_f!(core, crate::tpm::core::py::heat_conduction);

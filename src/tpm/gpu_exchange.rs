@@ -229,8 +229,10 @@ impl GpuExchange {
         })
     }
 
-    /// The exchange inside the GPU's stepping loop, nothing crossing to the host: each body's sunlight (what its
-    /// stepper's `insolate` wrote, over `1 - A`) and surface temperatures gathered into the exchange, the
+    /// The exchange inside the GPU's stepping loop, nothing crossing to the host: what each body's facets scatter
+    /// of the direct sunlight (from what its stepper's `insolate` wrote: the flux over `1 - A` times `A`, or with
+    /// an albedo that changes with the angle of incidence the sunlight less the flux) and their surface
+    /// temperatures gathered into the exchange, the
     /// reflections followed as `absorbed` follows them, and what each facet absorbs added to its stepper's flux,
     /// for `step_flux`; a body's craters are given it as what other facets send. `bodies` in the order of the
     /// exchange's facets, all on its context.
@@ -248,12 +250,14 @@ impl GpuExchange {
             {
                 bail!("craters of {} facets for a body of {}", c.craters().facets(), b.stepper.dim().1);
             }
-            // The sunlight falling on a facet is taken back from what it absorbs, over `1 - A`: one albedo a facet.
-            if b.stepper.albedo_law() != [0.0, 0.0] {
+            // With an albedo that changes with the angle of incidence, what a facet scatters of the direct
+            // sunlight is what falls on it less what it absorbs, both written by the stepper's sunlight pass.
+            if b.stepper.albedo_law() != [0.0, 0.0] && !b.stepper.incident_buffer().1 {
                 bail!(
-                    "a body's albedo changes with the angle of incidence (albedo_incidence): the exchange inside the GPU's \
-                     loop reads each facet's sunlight from what it absorbs over 1 - A, one albedo a facet. Leave the law \
-                     out, or give the exchange the sunlight from the host (absorbed)"
+                    "a body's albedo changes with the angle of incidence (albedo_incidence) and its flux did not come \
+                     from insolate: the exchange inside the GPU's loop takes what a facet scatters as the sunlight \
+                     falling on it less what it absorbs, which insolate writes. Call insolate before the exchange, or \
+                     give the exchange the sunlight from the host (absorbed, with incident_albedo)"
                 );
             }
         }
@@ -267,13 +271,20 @@ impl GpuExchange {
             let (gx, gy, stride) = Context::dispatch_2d(n as u64);
             let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tpm exchange io"),
-                contents: bytemuck::cast_slice(&[offset, n as u32, layers as u32, stride, b.craters.is_some() as u32, 0, 0, 0]),
+                contents: bytemuck::cast_slice(&[offset, n as u32, layers as u32, stride, b.craters.is_some() as u32, (b.stepper.albedo_law() != [0.0, 0.0]) as u32, 0, 0]),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let gather = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tpm exchange gather"),
                 layout: &self.gather.get_bind_group_layout(0),
-                entries: &[whole(0, &params), whole(1, &self.props), whole(2, b.stepper.flux_buffer()), whole(3, b.stepper.temperatures_buffer()), whole(4, &self.given)],
+                entries: &[
+                    whole(0, &params),
+                    whole(1, &self.props),
+                    whole(2, b.stepper.flux_buffer()),
+                    whole(3, b.stepper.temperatures_buffer()),
+                    whole(4, &self.given),
+                    whole(8, b.stepper.incident_buffer().0),
+                ],
             });
             let incoming = match b.craters.as_mut() {
                 Some(c) => c.incoming_from_the_gpu().clone(),
@@ -351,10 +362,18 @@ impl GpuExchange {
 
     /// What every facet absorbs from the others, as `exchange::absorbed`. Blocking: the result is read back.
     pub fn absorbed(&self, incident: Option<&[Float]>, temperature: Option<&[Float]>, bounces: Bounces) -> Result<Absorbed> {
+        self.absorbed_with(incident, None, temperature, bounces)
+    }
+
+    /// `absorbed`, with each facet's albedo for the direct sunlight given apart, as `exchange::absorbed_with`.
+    pub fn absorbed_with(&self, incident: Option<&[Float]>, incident_albedo: Option<&[Float]>, temperature: Option<&[Float]>, bounces: Bounces) -> Result<Absorbed> {
         check(&self.factors, &self.albedo, &self.emissivity, incident, temperature, bounces)?;
         let n = self.facets();
+        super::exchange::check_incident_albedo(incident_albedo, n)?;
         let passes = self.passes(bounces)?;
-        let given: Vec<f32> = (0..n).flat_map(|i| [incident.map_or(0.0, |s| s[i] as f32), temperature.map_or(0.0, |t| t[i] as f32)]).collect();
+        let direct = incident_albedo.unwrap_or(&self.albedo);
+        // What each facet scatters of the direct sunlight, in single precision as the shader multiplied it.
+        let given: Vec<f32> = (0..n).flat_map(|i| [incident.map_or(0.0, |s| direct[i] as f32 * s[i] as f32), temperature.map_or(0.0, |t| t[i] as f32)]).collect();
         self.ctx.queue.write_buffer(&self.given, 0, bytemuck::cast_slice(&given));
 
         let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm exchange") });
@@ -448,6 +467,18 @@ mod tests {
 
     #[test]
     fn the_exchange_in_the_gpu_s_loop_is_the_hosts() {
+        plates(false);
+    }
+
+    /// The same with an albedo that grows with the Sun's angle of incidence, under a low Sun: what a facet
+    /// scatters of the direct sunlight is what it does not absorb of it, on the GPU (the sunlight falling on it
+    /// less the flux, both from its stepper's sunlight pass) as on the host (`absorbed_with`).
+    #[test]
+    fn the_exchange_in_the_gpu_s_loop_takes_the_albedos_law() {
+        plates(true);
+    }
+
+    fn plates(law: bool) {
         // Two plates facing each other, one in the sunlight, the other facing away: what warms the second is the
         // first's scattered sunlight and heat. Stepped on the GPU without a readback, and on the host as a script
         // would, insolation, exchange and step one after another.
@@ -471,7 +502,10 @@ mod tests {
         let all: Vec<[Vec3; 3]> = lower.iter().chain(&upper).copied().collect();
         let factors = ViewFactors::exact(&all);
         let n = all.len();
-        let prop = Properties { albedo: 0.3, emissivity: 0.8, density: 1500.0, heat_capacity: 600.0, thermal_inertia: 50.0, conductivity: 50.0 * 50.0 / 9e5, diffusivity: 50.0 * 50.0 / 9e5 / 9e5, ..Default::default() };
+        let mut prop = Properties { albedo: 0.3, emissivity: 0.8, density: 1500.0, heat_capacity: 600.0, thermal_inertia: 50.0, conductivity: 50.0 * 50.0 / 9e5, diffusivity: 50.0 * 50.0 / 9e5 / 9e5, ..Default::default() };
+        if law {
+            prop.laws.albedo = super::super::core::Laws::MOON_ALBEDO;
+        }
         let (albedo, emissivity) = (vec![prop.albedo; n], vec![prop.emissivity; n]);
         let (layers, dz, dt, steps) = (20, 0.002 as Float, 60.0 as Float, 200);
         let gpu_ex = GpuExchange::new(ctx.clone(), &factors, &albedo, &emissivity).unwrap();
@@ -496,7 +530,9 @@ mod tests {
             g.upload(columns(layers, tris.len(), 150.0).view()).unwrap();
         }
         let au = 1.495978707e11f32;
-        let sun = [0.2 * au, 0.1 * au, au];
+        // With the law, a Sun 70 degrees from the lower plate's normal, where its albedo is nearly twice 0.3.
+        let sun = if law { [au, 0.1 * au, 0.36 * au] } else { [0.2 * au, 0.1 * au, au] };
+        let mut most_albedo = 0.0 as Float;
         for _ in 0..steps {
             // On the GPU: nothing read back.
             for g in gpu.iter_mut() {
@@ -512,6 +548,7 @@ mod tests {
             }
             // On the host.
             let mut incident = Vec::with_capacity(n);
+            let mut direct = Vec::with_capacity(n);
             let mut surface = Vec::with_capacity(n);
             for ((_, t), tris) in cpu.iter().zip([&lower, &upper]) {
                 for (f, tri) in tris.iter().enumerate() {
@@ -522,14 +559,16 @@ mod tests {
                     let cosi = nn.dot(v / d).max(0.0);
                     let r = d / au as Float;
                     incident.push(crate::util::SOLAR_CONSTANT as Float * cosi / (r * r));
+                    direct.push(prop.laws.albedo_at(prop.albedo, cosi));
                     surface.push(t[[0, f]]);
                 }
             }
-            let got = absorbed(&factors, &albedo, &emissivity, Some(&incident), Some(&surface), Bounces::default()).unwrap();
+            most_albedo = direct.iter().zip(&incident).filter(|(_, s)| **s > 0.0).fold(most_albedo, |m, (a, _)| m.max(*a));
+            let got = super::super::exchange::absorbed_with(&factors, &albedo, &emissivity, Some(&incident), Some(&direct), Some(&surface), Bounces::default()).unwrap();
             let mut at = 0;
             for (s, t) in cpu.iter_mut() {
                 let m = t.ncols();
-                let flux: Vec<Float> = (0..m).map(|f| (1.0 - prop.albedo) * incident[at + f] + got.scattered[at + f] + got.thermal[at + f]).collect();
+                let flux: Vec<Float> = (0..m).map(|f| (1.0 - direct[at + f]) * incident[at + f] + got.scattered[at + f] + got.thermal[at + f]).collect();
                 s.step(t.view_mut(), Surface::Flux(ndarray::ArrayView1::from(&flux)), &prop, dt, dz, 0.0).unwrap();
                 at += m;
             }
@@ -541,9 +580,39 @@ mod tests {
         }
         // The plate facing away is warmed by the other: well over what it would be without.
         let away = cpu[1].1.row(0).iter().copied().fold(Float::INFINITY, Float::min);
-        measured(&format!("the exchange inside the GPU's loop against the host's, {steps} steps: {worst:.4} K at most; the plate facing away at {away:.1} K"));
+        measured(&format!(
+            "the exchange inside the GPU's loop against the host's, {steps} steps{}: {worst:.4} K at most; the plate facing away at {away:.1} K",
+            if law { format!(", the albedo's law (the lit plate's albedo {most_albedo:.3})") } else { String::new() }
+        ));
         assert!(worst < 0.01, "{worst} K");
-        assert!(away > 160.0, "{away} K");
+        if law {
+            assert!(most_albedo > 0.5, "the law at work: {most_albedo}");
+            assert!(away > 150.5, "{away} K");
+        } else {
+            assert!(away > 160.0, "{away} K");
+        }
+    }
+
+    #[test]
+    fn the_gpu_takes_an_albedo_for_the_direct_sunlight() {
+        let Some(ctx) = device() else { return };
+        let mut dice = Dice(11);
+        let n = 2000;
+        let factors = scattered_factors(n, 30, 0.7, &mut dice);
+        let albedo: Vec<Float> = (0..n).map(|_| 0.05 + 0.3 * dice.roll()).collect();
+        let direct: Vec<Float> = albedo.iter().map(|a| (a + 0.5 * dice.roll()).min(1.0)).collect();
+        let emissivity = vec![0.9 as Float; n];
+        let sun: Vec<Float> = (0..n).map(|_| (1361.0 * (dice.roll() - 0.4)).max(0.0)).collect();
+        let gpu = GpuExchange::new(ctx, &factors, &albedo, &emissivity).unwrap();
+        let want = super::super::exchange::absorbed_with(&factors, &albedo, &emissivity, Some(&sun), Some(&direct), None, Bounces::default()).unwrap();
+        let got = gpu.absorbed_with(Some(&sun), Some(&direct), None, Bounces::default()).unwrap();
+        let plain = gpu.absorbed(Some(&sun), None, Bounces::default()).unwrap();
+        let most = want.scattered.iter().fold(0.0 as Float, |m, v| m.max(*v));
+        let apart = |a: &[Float], b: &[Float]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0 as Float, Float::max) / most;
+        measured(&format!("an albedo for the direct sunlight, GPU against CPU: {:.1e} of the largest flux", apart(&got.scattered, &want.scattered)));
+        assert!(apart(&got.scattered, &want.scattered) < 1e-5, "{}", apart(&got.scattered, &want.scattered));
+        assert!(apart(&plain.scattered, &want.scattered) > 0.1, "the two albedos are told apart");
+        assert!(gpu.absorbed_with(Some(&sun), Some(&direct[..5]), None, Bounces::default()).is_err());
     }
 
     #[test]

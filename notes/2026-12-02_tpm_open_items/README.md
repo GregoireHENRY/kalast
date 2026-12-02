@@ -74,6 +74,32 @@ A(i) = A0 + a (i / 45 deg)^3 + b (i / 90 deg)^8
 | `solar_bc` against `flux_bc` given `insolation`, a material and a ground with each facet's albedo | the same to the bit |
 | The GPU's `step_sun` with the law against the CPU given `insolation`, 100 steps, facets from facing the Sun to 86 degrees | within 0.00006 K |
 
+**Since (the same evening): the exchange follows the law.** The user, on the paper's note that "a facet absorbs
+1 - A(i) of the direct sunlight and scatters A0 of it to the others: the two do not add up to one", to decide
+between the law in the radiosity as well and the law kept to convex bodies: "im not sure to understand, but yeah we
+dont limit ourself to convex bodies". In plain words: with the law a facet reflects more of a low Sun. The engine
+took that into account for what the facet keeps, and still sent on to its neighbours only the share of the
+albedo at normal incidence, so on a concave shape some of the light was neither absorbed nor passed on.
+
+- **Now what a facet does not absorb of the direct sunlight is what it scatters**, `A(i)` of it. What arrives from
+  the other facets comes from every side and keeps the albedo at normal incidence, absorbed and scattered alike.
+- CPU: `core.albedo_at(cosi, prop)` gives each facet's albedo at the Sun's incidence, and
+  `exchange.absorbed(..., incident_albedo=...)` (`exchange::absorbed_with`) scatters the direct sunlight by it.
+- GPU: `GpuExchange.absorbed(..., incident_albedo=...)` the same, and the exchange inside the GPU's loop by itself:
+  the stepper's sunlight pass (`insolate`) now writes the sunlight falling on each facet beside what the facet
+  absorbs of it, and the exchange takes what the facet scatters as the first less the second. It no longer
+  refuses a body with the law (it still does if the flux came from the host and not from `insolate`).
+- Inside a crater of a rough surface the albedo stays the one at normal incidence: absorbed and scattered by the
+  same number there, so nothing is lost; the law is not applied at that scale.
+- The browser's Python has both (`albedo_at`, `incident_albedo`).
+
+| Test | Result |
+|---|---|
+| Light let into a closed box, the Moon's law, facets lit at 0 to 84 degrees of incidence | 1041.30 W absorbed of 1041.30 W let in; with the direct sunlight scattered by the albedo at normal incidence, as before: 910.66 W, 12.5 % missing |
+| `GpuExchange.absorbed` with an albedo for the direct sunlight against the CPU's, 2,000 facets | 2.7e-7 of the largest flux |
+| Two plates under a Sun at 70 degrees with the law (the lit plate's albedo 0.563), 200 steps, the GPU's loop against the host's | the same temperatures (0.0000 K); the plate facing away at 192.4 K |
+| Without a law | as before, to the bit (the albedo is its own albedo for the direct sunlight) |
+
 ## A graded ground of a material that changes with depth
 
 `Ground.graded` made a graded column of one material; a script that wanted the Moon's regolith, denser and more

@@ -32,6 +32,9 @@ struct Sun {
 @group(0) @binding(4) var<storage, read> facet_props: array<f32>;
 // One a facet: what it absorbs (W/m2).
 @group(0) @binding(5) var<storage, read_write> flux: array<f32>;
+// One a facet: the sunlight falling on it, before its albedo (W/m2). What it scatters of the direct sunlight is
+// this less what it absorbs, whatever its albedo did with the angle: for the exchange between facets.
+@group(0) @binding(6) var<storage, read_write> incident: array<f32>;
 
 /// `S (1 - A(i)) cos(i) lit / r^2` for each facet.
 @compute @workgroup_size(64)
@@ -56,4 +59,5 @@ fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
         absorbs = max(absorbs - sun.albedo_a * x * x * x - sun.albedo_b * y4 * y4, 0.0);
     }
     flux[f] = sun.constant * absorbs * cosi * lit[f] / (r * r);
+    incident[f] = sun.constant * cosi * lit[f] / (r * r);
 }

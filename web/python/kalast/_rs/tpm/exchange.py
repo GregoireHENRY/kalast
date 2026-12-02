@@ -114,13 +114,16 @@ def _spread(v, name):
         return _per_facet(v, name)
 
 
-def absorbed(factors, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1.0e-6):
-    """What every facet absorbs from the others (W/m2): `(scattered, thermal)`."""
+def absorbed(factors, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1.0e-6, incident_albedo=None):
+    """What every facet absorbs from the others (W/m2): `(scattered, thermal)`.
+    `incident_albedo`: each facet's albedo for the direct sunlight, where it
+    is not `albedo` (`core.albedo_at`)."""
     if not isinstance(factors, ViewFactors):
         raise TypeError(f"argument 'factors': '{type(factors).__name__}' object cannot be converted to 'ViewFactors'")
     scattered, thermal = _fn(
         "exchange.absorbed", factors, _spread(albedo, "albedo"), _spread(emissivity, "emissivity"),
         None if incident is None else _per_facet(incident, "incident"),
         None if temperature is None else _per_facet(temperature, "temperature"), int(bounces), float(tolerance),
+        None if incident_albedo is None else _spread(incident_albedo, "incident_albedo"),
     )
     return scattered, thermal

@@ -194,6 +194,10 @@ pub struct GpuStepper {
     t: wgpu::Buffer,
     rest: wgpu::Buffer,
     flux: wgpu::Buffer,
+    /// The sunlight falling on each facet (W/m2), before its albedo, as the sunlight pass last wrote it.
+    incident: wgpu::Buffer,
+    /// Whether `flux` is what the sunlight pass wrote of `incident`, with only what an exchange added since.
+    incident_current: bool,
     work: [wgpu::Buffer; 3],
     props: wgpu::Buffer,
     facet_props: wgpu::Buffer,
@@ -259,6 +263,7 @@ impl GpuStepper {
         let t = zeros("tpm stepper t", n, wgpu::BufferUsages::COPY_SRC);
         let rest = zeros("tpm stepper rest", n, wgpu::BufferUsages::empty());
         let flux = zeros("tpm stepper flux", facets as u64, wgpu::BufferUsages::COPY_SRC);
+        let incident = zeros("tpm stepper incident", facets as u64, wgpu::BufferUsages::COPY_SRC);
         let work = [
             zeros("tpm stepper work a", n, wgpu::BufferUsages::empty()),
             zeros("tpm stepper work b", n, wgpu::BufferUsages::empty()),
@@ -346,10 +351,11 @@ impl GpuStepper {
                 storage(3, true),
                 storage(4, true),
                 storage(5, false),
+                storage(6, false),
             ],
         });
         let binds = Self::bind(device, &layout, &params_buf, size, &t, &rest, &flux, &props, &facet_props, &work);
-        let sun_bind = Self::bind_sun(device, &sun_layout, &sun, &positions, &normals, &lit, &facet_props, &flux);
+        let sun_bind = Self::bind_sun(device, &sun_layout, &sun, &positions, &normals, &lit, &facet_props, &flux, &incident);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tpm stepper"),
@@ -418,6 +424,8 @@ impl GpuStepper {
             t,
             rest,
             flux,
+            incident,
+            incident_current: false,
             work,
             props,
             facet_props,
@@ -486,11 +494,12 @@ impl GpuStepper {
         lit: &wgpu::Buffer,
         facet_props: &wgpu::Buffer,
         flux: &wgpu::Buffer,
+        incident: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tpm stepper sun"),
             layout,
-            entries: &[whole(0, sun), whole(1, positions), whole(2, normals), whole(3, lit), whole(4, facet_props), whole(5, flux)],
+            entries: &[whole(0, sun), whole(1, positions), whole(2, normals), whole(3, lit), whole(4, facet_props), whole(5, flux), whole(6, incident)],
         })
     }
 
@@ -518,7 +527,7 @@ impl GpuStepper {
         self.facet_props = stored("tpm stepper facet props", &up.facet_props);
         let size = std::mem::size_of::<Params>() as u64;
         self.binds = Self::bind(device, &self.layout, &self.params_buf, size, &self.t, &self.rest, &self.flux, &self.props, &self.facet_props, &self.work);
-        self.sun_bind = Self::bind_sun(device, &self.sun_layout, &self.sun, &self.positions, &self.normals, &self.lit, &self.facet_props, &self.flux);
+        self.sun_bind = Self::bind_sun(device, &self.sun_layout, &self.sun, &self.positions, &self.normals, &self.lit, &self.facet_props, &self.flux, &self.incident);
         self.base.node_stride = up.node_stride;
         self.base.facet_stride = up.facet_stride;
         self.base.capacity_law = up.laws.heat_capacity.is_some() as u32;
@@ -609,6 +618,7 @@ impl GpuStepper {
             bail!("the absorbed flux of facet {i} is {f} W/m2: it must be finite and not negative");
         }
         self.ready(dt)?;
+        self.incident_current = false;
         self.ctx.queue.write_buffer(&self.flux, 0, bytemuck::cast_slice(flux));
         self.advance(dt, false, false)
     }
@@ -622,6 +632,7 @@ impl GpuStepper {
             bail!("the surface temperature of facet {i} is {v} K: it must be finite and positive");
         }
         self.ready(dt)?;
+        self.incident_current = false;
         self.ctx.queue.write_buffer(&self.flux, 0, bytemuck::cast_slice(temperature));
         self.advance(dt, true, false)
     }
@@ -650,6 +661,7 @@ impl GpuStepper {
                 _pad: [0.0; 2],
             }),
         );
+        self.incident_current = true;
         self.advance(dt, false, true)
     }
 
@@ -786,6 +798,14 @@ impl GpuStepper {
         &self.flux
     }
 
+    /// The sunlight falling on each facet, before its albedo, as `insolate` wrote it beside what the facet
+    /// absorbs of it; and whether the two still belong together (`insolate` or `step_sun` wrote the flux last,
+    /// not the host). What a facet scatters of the direct sunlight is the first less the second, whatever its
+    /// albedo did with the angle of incidence: for `GpuExchange::exchange`.
+    pub(crate) fn incident_buffer(&self) -> (&wgpu::Buffer, bool) {
+        (&self.incident, self.incident_current)
+    }
+
     /// One step of `dt` (s) from the fluxes already on the GPU: those `insolate` wrote, with what
     /// `GpuExchange::exchange` added, or another pass of the same context. Nothing crosses to the GPU.
     pub fn step_flux(&mut self, dt: Float) -> Result<()> {
@@ -821,6 +841,7 @@ impl GpuStepper {
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
         }
         self.ctx.queue.submit([encoder.finish()]);
+        self.incident_current = true;
         Ok(())
     }
 }
