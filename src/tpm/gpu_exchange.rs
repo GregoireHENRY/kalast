@@ -486,7 +486,9 @@ mod tests {
         use super::super::gpu_stepper::GpuStepper;
         use super::super::properties::Properties;
         use super::super::stepper::{Scheme, Stepper, Surface};
-        let Some(ctx) = device() else { return };
+        // With the law the sunlight comes through the shader's own `acos`: not on a software adapter, whose
+        // functions are approximations (`Context::with_functions_of_its_own`).
+        let Some(ctx) = (if law { Context::with_functions_of_its_own() } else { device() }) else { return };
         let plate = |z: Float, up: bool| -> Vec<[Vec3; 3]> {
             let mut out = Vec::new();
             for i in 0..3 {
