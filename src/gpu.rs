@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 
+#[derive(Debug)]
 pub struct Context {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,

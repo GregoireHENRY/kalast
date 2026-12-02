@@ -1,4 +1,5 @@
-use crate::{Mat4, Vec3};
+// What the GPU reads: single precision, whatever the engine's `Float` is.
+use glam::{Mat4, Vec3};
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -122,7 +123,7 @@ pub struct Light {
     /// be right for at most one body -- too small on the coarse layers (acne)
     /// and too large on the fine ones (detached shadows). Resolved on the CPU
     /// so a user-pinned value still wins, exactly as before.
-    pub layer_bias: [crate::Vec4; MAX_SHADOW_LAYERS],
+    pub layer_bias: [glam::Vec4; MAX_SHADOW_LAYERS],
 
     pub pos: Vec3,
     /// How many of `view_proj_layers` are valid this frame.
@@ -193,17 +194,17 @@ pub const COLORMAP_SIZE: usize = 256;
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Colormap {
     /// `rgb` in xyz; `w` unused, present because uniform arrays are stride-16.
-    pub lut: [crate::Vec4; COLORMAP_SIZE],
+    pub lut: [glam::Vec4; COLORMAP_SIZE],
 }
 
 impl Default for Colormap {
     fn default() -> Self {
         // Greyscale, so a mesh with values but no colormap set still reads as
         // data rather than as a single flat colour.
-        let mut lut = [crate::Vec4::ZERO; COLORMAP_SIZE];
+        let mut lut = [glam::Vec4::ZERO; COLORMAP_SIZE];
         for (i, e) in lut.iter_mut().enumerate() {
             let t = i as f32 / (COLORMAP_SIZE - 1) as f32;
-            *e = crate::Vec4::new(t, t, t, 1.0);
+            *e = glam::Vec4::new(t, t, t, 1.0);
         }
         Self { lut }
     }

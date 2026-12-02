@@ -16,13 +16,15 @@ exchange (E2, E8). Continues `notes/2026-11-22_tpm_stepper/`.
 - [x] The exchange on the CPU (E2): `tpm::exchange`, sparse view factors and what every facet absorbs of the
       sunlight the others scatter and of their thermal radiation, reflections followed to the end, over every
       facet of every body. Five Rust tests, `kalast.tpm.exchange` from Python, `tests/test_tpm_exchange.py`.
-- [ ] Visibility between two facets (a third one in the way) for view factors computed on the CPU: the hemicube
-      has it on the GPU; the CPU needs rays or clipping.
+- [x] Visibility between two facets (a third one in the way) for view factors computed on the CPU: the hemicube
+      has it on the GPU; the CPU needs rays or clipping. Done on 24 November (`64f96c4`, `ViewFactors.visible`,
+      `notes/2026-11-24_tpm_roughness/`).
 - [x] The exchange on the GPU: `tpm::gpu_exchange::GpuExchange`, `kalast._rs.tpm.gpu.GpuExchange`, within 3e-7 of the
       CPU. Three Rust tests, `tests/test_tpm_gpu_exchange.py`.
-- [ ] The exchange inside the stepping loop on the GPU, without the round trip through the host (the temperatures
-      and the flux stay there): `GpuStepper` taking a `GpuExchange`.
-- [ ] `kalast/tpm/heating.py` as a wrapper over it (E12).
+- [x] The exchange inside the stepping loop on the GPU, without the round trip through the host (the temperatures
+      and the flux stay there): `GpuStepper` taking a `GpuExchange`. Done on 24 November (`3955b07`,
+      `GpuExchange.exchange`).
+- [x] `kalast/tpm/heating.py` as a wrapper over it (E12). Done on 24 November (`77c9757`).
 
 ## What it computes
 
@@ -197,6 +199,9 @@ move the same way, so the comparison "with and without the eclipse" is the same 
 column without shadows.
 
 ## State of the plan's engine items
+
+**Since (written 2 December 2026):** E6, E3, E12 and E7's image and flux were done on 24 November, E7's rest on
+2 December. The table below is the state on 23 November; now: `notes/2026-12-02_status/README.md`, section 2.
 
 | Item | State |
 |---|---|

@@ -32,6 +32,222 @@ struct Params {
     _pad: u32,
 }
 
+/// A band's radiance against temperature on the CPU: `e int B(T, lambda) R(lambda) dlambda` (W/m2/sr), the
+/// response `R` at the given wavelengths, by the trapezium, tabulated at `n_table` temperatures from `t_min` to
+/// `t_max` and read between them by straight lines, as `GpuRadiance` reads the same table on the GPU.
+#[derive(Clone, Debug)]
+pub struct Band {
+    wavelength: Vec<f64>,
+    response: Vec<f64>,
+    pub emissivity: f64,
+    t_min: f64,
+    t_max: f64,
+    table: Vec<f64>,
+    norm: f64,
+    effective: f64,
+}
+
+/// Planck's radiance (W/m2/m/sr) in double precision, with the defined constants: `emit::planck`'s, wider.
+fn planck(t: f64, w: f64) -> f64 {
+    const H: f64 = 6.626_070_15e-34;
+    const C: f64 = 299_792_458.0;
+    const K: f64 = 1.380_649e-23;
+    if !(t > 0.0) {
+        return 0.0;
+    }
+    2.0 * H * C * C / (w.powi(5) * (H * C / (K * t * w)).exp_m1())
+}
+
+fn trapezium(x: &[f64], y: impl Fn(usize) -> f64) -> f64 {
+    (1..x.len()).map(|i| 0.5 * (x[i] - x[i - 1]) * (y(i) + y(i - 1))).sum()
+}
+
+impl Band {
+    /// `wavelength` in metres, increasing, `response` of any scale, `emissivity` grey.
+    pub fn new(wavelength: &[f64], response: &[f64], emissivity: f64, t_min: f64, t_max: f64, n_table: usize) -> anyhow::Result<Self> {
+        if wavelength.len() != response.len() || wavelength.len() < 2 {
+            anyhow::bail!("{} wavelengths and {} responses: two or more of each, as many", wavelength.len(), response.len());
+        }
+        if wavelength.windows(2).any(|w| !(w[1] > w[0])) || wavelength.iter().any(|w| !(*w > 0.0)) {
+            anyhow::bail!("the wavelengths must be positive and increasing");
+        }
+        if !(t_min > 0.0 && t_max > t_min && n_table >= 2) {
+            anyhow::bail!("a table from {t_min} K to {t_max} K at {n_table} temperatures: 0 < t_min < t_max, two or more");
+        }
+        if !(emissivity > 0.0 && emissivity <= 1.0) {
+            anyhow::bail!("an emissivity of {emissivity}: more than 0, up to 1");
+        }
+        let norm = trapezium(wavelength, |i| response[i]);
+        if !(norm > 0.0) {
+            anyhow::bail!("the response integrates to {norm}: it must be positive");
+        }
+        let effective = trapezium(wavelength, |i| response[i] * wavelength[i]) / norm;
+        let mut band = Self { wavelength: wavelength.to_vec(), response: response.to_vec(), emissivity, t_min, t_max, table: Vec::new(), norm, effective };
+        band.table = (0..n_table).map(|k| band.exact(t_min + (t_max - t_min) * k as f64 / (n_table - 1) as f64)).collect();
+        Ok(band)
+    }
+
+    /// The radiance at `t` (K) without the table: the integral itself.
+    pub fn exact(&self, t: f64) -> f64 {
+        self.emissivity * trapezium(&self.wavelength, |i| planck(t, self.wavelength[i]) * self.response[i])
+    }
+
+    /// The radiance at `t` (K) from the table, held at its ends outside it, as on the GPU.
+    pub fn radiance(&self, t: f64) -> f64 {
+        let n = self.table.len();
+        let x = ((t - self.t_min) / (self.t_max - self.t_min) * (n - 1) as f64).clamp(0.0, (n - 1) as f64 - 1e-9);
+        let i = x.floor() as usize;
+        let f = x - i as f64;
+        self.table[i] + f * (self.table[i + 1] - self.table[i])
+    }
+
+    /// The temperature (K) that gives the radiance `l`, read back from the table.
+    pub fn brightness_temperature(&self, l: f64) -> f64 {
+        let n = self.table.len();
+        let k = self.table.partition_point(|&v| v < l).clamp(1, n - 1);
+        let (a, b) = (self.table[k - 1], self.table[k]);
+        let f = if b > a { ((l - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        self.t_min + (self.t_max - self.t_min) * ((k - 1) as f64 + f) / (n - 1) as f64
+    }
+
+    /// The Sun's irradiance in the band at `dau` (AU) from it (W/m2), `int F(lambda) R(lambda) dlambda` with
+    /// the response as it is given: the Sun a black body at `temperature` (K) of its nominal radius, 5772 K
+    /// its effective temperature (IAU 2015), which over every wavelength is the solar constant. In the thermal
+    /// infrared the Sun is some 5000 K bright (about 13 % less light than at 5772 K): give that for such a band.
+    /// The band's emissivity is not in it. What a facet sends back of it: `observe::observed`.
+    pub fn solar_irradiance(&self, dau: f64, temperature: f64) -> anyhow::Result<f64> {
+        /// The Sun's nominal radius and the astronomical unit (m), IAU 2015 and 2012.
+        const SUN_RADIUS: f64 = 6.957e8;
+        const AU: f64 = 1.495_978_707e11;
+        if !(dau > 0.0 && dau.is_finite() && temperature > 0.0 && temperature.is_finite()) {
+            anyhow::bail!("the Sun at {dau} au and {temperature} K: both must be positive");
+        }
+        let seen = (SUN_RADIUS / (dau * AU)).powi(2);
+        Ok(std::f64::consts::PI * seen * trapezium(&self.wavelength, |i| planck(temperature, self.wavelength[i]) * self.response[i]))
+    }
+
+    pub fn table(&self) -> &[f64] {
+        &self.table
+    }
+
+    pub fn range(&self) -> (f64, f64) {
+        (self.t_min, self.t_max)
+    }
+
+    /// The response's integral (m).
+    pub fn norm(&self) -> f64 {
+        self.norm
+    }
+
+    /// The response-weighted wavelength (m).
+    pub fn effective_wavelength(&self) -> f64 {
+        self.effective
+    }
+}
+
+#[cfg(feature = "python")]
+pub(crate) mod py {
+    use numpy::{IntoPyArray, PyArray1};
+    use pyo3::prelude::*;
+
+    use super::super::core::py::value_error;
+
+    /// A band's radiance against temperature: `e int B(T, lambda) R(lambda) dlambda` (W/m2/sr), the response at
+    /// the given wavelengths (m) by the trapezium, tabulated from `t_min` to `t_max` at `n_table` temperatures and
+    /// read by straight lines between them, as `GpuRadiance` reads the same table on the GPU.
+    #[pyclass(module = "kalast._rs.tpm.radiance")]
+    pub struct Band {
+        pub(crate) inner: super::Band,
+    }
+
+    #[pymethods]
+    impl Band {
+        #[new]
+        #[pyo3(signature = (wavelength, response, emissivity=1.0, t_min=30.0, t_max=500.0, n_table=20000))]
+        fn new(wavelength: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>, response: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>, emissivity: f64, t_min: f64, t_max: f64, n_table: usize) -> PyResult<Self> {
+            super::Band::new(wavelength.as_slice()?, response.as_slice()?, emissivity, t_min, t_max, n_table).map(|inner| Self { inner }).map_err(value_error)
+        }
+
+        /// The radiance (W/m2/sr) at each temperature, from the table.
+        fn radiance<'py>(&self, py: Python<'py>, t: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+            Ok(t.as_slice()?.iter().map(|&t| self.inner.radiance(t)).collect::<Vec<_>>().into_pyarray(py))
+        }
+
+        /// The same without the table: the integral itself.
+        fn exact<'py>(&self, py: Python<'py>, t: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+            Ok(t.as_slice()?.iter().map(|&t| self.inner.exact(t)).collect::<Vec<_>>().into_pyarray(py))
+        }
+
+        /// The temperature (K) of each radiance, read back from the table.
+        fn brightness_temperature<'py>(&self, py: Python<'py>, l: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>) -> PyResult<Bound<'py, PyArray1<f64>>> {
+            Ok(l.as_slice()?.iter().map(|&l| self.inner.brightness_temperature(l)).collect::<Vec<_>>().into_pyarray(py))
+        }
+
+        /// The Sun's irradiance in the band at `dau` (AU) from it (W/m2), the response as it is given: the Sun a
+        /// black body at `temperature` (K), 5772 its effective temperature; in the thermal infrared it is some
+        /// 5000 K bright. For the sunlight a surface reflects in the band (`kalast.tpm.radiance.observed`).
+        #[pyo3(signature = (dau, temperature=5772.0))]
+        fn solar_irradiance(&self, dau: f64, temperature: f64) -> PyResult<f64> {
+            self.inner.solar_irradiance(dau, temperature).map_err(value_error)
+        }
+
+        /// The table, `(n_table,)`, as `GpuRadiance` takes it.
+        #[getter]
+        fn table<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+            self.inner.table().to_vec().into_pyarray(py)
+        }
+
+        /// `(t_min, t_max)` (K).
+        #[getter]
+        fn range(&self) -> (f64, f64) {
+            self.inner.range()
+        }
+
+        /// The response's integral (m).
+        #[getter]
+        fn norm(&self) -> f64 {
+            self.inner.norm()
+        }
+
+        /// The response-weighted wavelength (m).
+        #[getter]
+        fn effective_wavelength(&self) -> f64 {
+            self.inner.effective_wavelength()
+        }
+
+        #[getter]
+        fn emissivity(&self) -> f64 {
+            self.inner.emissivity
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Band;
+
+    /// Over every wavelength the Sun's irradiance at 1 au is the solar constant; it falls as the distance
+    /// squared, and a thermal band holds a small share of it.
+    #[test]
+    fn the_suns_light_in_a_band() {
+        // 0.1 to 1000 micrometres, even in the logarithm, a response of 1.
+        let n = 4000;
+        let wavelength: Vec<f64> = (0..n).map(|i| 1e-7 * 1e4f64.powf(i as f64 / (n - 1) as f64)).collect();
+        let all = Band::new(&wavelength, &vec![1.0; n], 1.0, 30.0, 500.0, 16).unwrap();
+        let constant = all.solar_irradiance(1.0, 5772.0).unwrap();
+        assert!((constant / 1361.0 - 1.0).abs() < 2e-3, "{constant} W/m2");
+        assert!((all.solar_irradiance(2.0, 5772.0).unwrap() / constant - 0.25).abs() < 1e-12);
+        // 8 to 14 micrometres: a thousandth of it, and less from a cooler Sun.
+        let w: Vec<f64> = (0..200).map(|i| 8e-6 + 6e-6 * i as f64 / 199.0).collect();
+        let band = Band::new(&w, &vec![1.0; 200], 0.9, 30.0, 500.0, 16).unwrap();
+        let thermal = band.solar_irradiance(1.0, 5772.0).unwrap();
+        assert!(thermal > 0.5 && thermal < 2.0, "{thermal} W/m2 from 8 to 14 micrometres");
+        let cooler = band.solar_irradiance(1.0, 5000.0).unwrap();
+        assert!(cooler < thermal && cooler > 0.8 * thermal, "{cooler} against {thermal}");
+        assert!(all.solar_irradiance(0.0, 5772.0).is_err() && all.solar_irradiance(1.0, 0.0).is_err());
+    }
+}
+
 pub struct GpuRadiance {
     ctx: Arc<Context>,
     pipeline: wgpu::ComputePipeline,
@@ -288,6 +504,54 @@ impl GpuRadiance {
         Ok(())
     }
 
+    /// Read the surfaces straight out of a `GpuStepper` on the same context:
+    /// its column buffer holds a facet's column in one stretch, the surface
+    /// first, so the shader strides by its layers. One bind group, both for
+    /// the stepper's one buffer: `compute`'s `front` is then ignored.
+    pub fn bind_stepper(&mut self, stepper: &super::gpu_stepper::GpuStepper) -> Result<(), String> {
+        if !Arc::ptr_eq(&self.ctx, stepper.context()) {
+            return Err("the stepper was built on a different GPU context: build both from one Context, or use set_temperatures".into());
+        }
+        let (layers, facets) = stepper.dim();
+        if facets != self.n_facets as usize {
+            return Err(format!("the stepper has {facets} facets, radiance was built for {}", self.n_facets));
+        }
+        let device = &self.ctx.device;
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("radiance params (stepper)"),
+            contents: bytemuck::bytes_of(&Params {
+                n_facets: self.n_facets,
+                n_bands: self.n_bands,
+                n_table: self.n_table,
+                temp_stride: layers as u32,
+                t_min: self.t_min,
+                t_inv_step: self.t_inv_step,
+                stride_x: self.stride_x,
+                _pad: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("radiance stepper"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: stepper.temperatures_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.tables.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.out.as_entire_binding() },
+            ],
+        });
+        self.tpm_binds = Some([bind.clone(), bind]);
+        self.tpm_params = Some(params);
+        Ok(())
+    }
+
+    /// The radiance buffer `compute` fills, `(n_facets, n_bands)` flat: for a
+    /// pass on the same context that reads it (the thermal image).
+    pub(crate) fn out_buffer(&self) -> &wgpu::Buffer {
+        &self.out
+    }
+
     /// Upload surface temperatures, one per facet. Use when the TPM ran on
     /// the CPU, or on another device.
     pub fn set_temperatures(&mut self, t: &[f32]) -> Result<(), String> {
@@ -306,6 +570,28 @@ impl GpuRadiance {
     }
 
     /// Radiance for every facet and band, `(n_facets, n_bands)` flattened.
+    /// `compute` without the readback: the radiance written where a pass of the same context reads it (the
+    /// thermal image, `sim.request_thermal_image`).
+    pub fn run(&self, front: usize) {
+        let bind = match &self.tpm_binds {
+            Some(b) => &b[front & 1],
+            None => &self.own_bind,
+        };
+        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("radiance") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("radiance"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, Some(bind), &[]);
+            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+        }
+        self.ctx.queue.submit([encoder.finish()]);
+    }
+
+    /// The device and queue it runs on.
+    pub fn context(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+
     pub fn compute(&self, front: usize) -> Vec<f32> {
         let bind = match &self.tpm_binds {
             Some(b) => &b[front & 1],

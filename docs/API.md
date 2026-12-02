@@ -28,6 +28,16 @@ Defined in `src/py/app/`. Rust types map to Python as `bool` → `bool`,
 `u32`/`usize` → `int`, `f32`/`Float` → `float`, `String` → `str`, `Vec3`/`Mat4`
 → `numpy` arrays.
 
+**Precision.** kalast computes in single precision unless it is built with
+the `use_f64` feature (`maturin develop --release --features ext,use_f64`;
+`cargo run --release --features use_f64 --bin kalast` for the UI app).
+`kalast.Float` is the build's numpy type, `numpy.float32` or `numpy.float64`,
+and `kalast.FLOAT_BITS` its width, 32 or 64. The arrays the engine returns,
+and those it changes in place (the temperatures `core.columns` makes), have
+that type: make your own with `dtype=kalast.Float` and a script runs on both
+builds. What a GPU computes is `numpy.float32` in both: `kalast._rs.tpm.gpu`'s
+arrays, the renderer's buffers and what is read back from them.
+
 **Everything here is a binding, not an implementation.** The engine is Rust;
 this reference describes the door into it. Every entry below should be a thin
 call onto something a Rust program could call just as directly — if a feature
@@ -1583,8 +1593,9 @@ normal points to (vertices counter-clockwise from there): the double contour int
 It is exact for neighbours that share a side or a corner, where the formula of two points fails
 (`view_factor_facets` is 37.8 % low on two squares sharing a side, `view_factor_triangles` 3.7 %
 high at its default setting); a triangle crossing the other's plane counts for its part in
-front. It does not look for a third surface between the two: use the hemicube for a whole
-body, and this as the reference for a pair. See `notes/2026-11-23_tpm_view_factor_exact/`.
+front. It does not look for a third surface between the two: for a whole body, or two, use
+`exchange.ViewFactors.visible` on the CPU or the hemicube on the GPU, and this as the reference for a pair.
+See `notes/2026-11-23_tpm_view_factor_exact/`.
 
 ## `sim.gpu_timings()` — where a frame's GPU time went
 
@@ -1652,6 +1663,7 @@ while app.running:
 | `columns(layers, facets, t)` | the temperatures, starting at `t` (K) -- one for the body, or one a facet, each column at its own: `t[0]` the surface, `t[-1]` the bottom, `t[:, i]` the ground under facet `i` -- of the float type kalast was built with, which the four below change in place |
 | `solar_bc(t, dau, cosi, prop, dz)` | each surface temperature solved for `S (1-A) max(cos i, 0) / dau^2 = e sigma T0^4 - k dT/dz`: the sunlight absorbed, radiated, and conducted into the column. `dau` in AU, `cosi` one per facet, `dz` the layer thickness (m) |
 | `flux_bc(t, flux, prop, dz)` | the same balance from the flux each facet absorbs, `flux` in W/m2, one per facet: `Q = e sigma T0^4 - k dT/dz`. For what a surface absorbs besides the direct sunlight -- sunlight scattered by other surfaces, their thermal radiation -- added to `radiation_sun(dau, cosi, albedo)`. `solar_bc` is this for the sunlight alone. A flux that is negative or not finite is an error |
+| `insolation(dau, cosi, prop, lit=None)` | the sunlight each facet absorbs (W/m2), `S (1-A) max(cos i, 0) lit / dau^2`, `lit` each facet's lit share where something shadows it: what `solar_bc` balances, for `flux_bc` or `Stepper.step` once a script has added what the surface receives from others. `A` is the albedo of `prop`, at the facet's incidence where `albedo_incidence` is set |
 | `bottom_adiabatic(t)` | no heat through the base: the last layer at the temperature of the one above |
 | `bottom_flux(t, q, prop, dz)` | a heat flow `q` (W/m2) through the base, from below: `t[-1] = t[-2] + q dz / k`. `q = 0` is `bottom_adiabatic`. The Moon's is 0.018 W/m2. On the GPU: `GpuTpm.set_bottom_flux(q, spacing)`, once |
 | `heat_conduction(t, prop, dt, dz)` | one explicit step of `dt` (s) through each column's interior, layers `dz` apart |
@@ -1729,9 +1741,11 @@ core.heat_conduction(t, ground, dt, dz)
 | `conductivity`, `density`, `heat_capacity` | `(layers, facets)`, as the temperatures |
 | `radiative_conductivity` | `chi` in `k(T) = k_c (1 + chi (T / 350)**3)`, `k_c` being `conductivity`: 0 by default, 2.7 for the Moon |
 | `heat_capacity_polynomial` | `c(T) = a[0] + a[1] T + ... + a[4] T**4` (J/kg/K) in place of `heat_capacity`: up to five coefficients, `None` by default |
+| `albedo_incidence` | `(a, b)` in `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`, the albedo growing with the Sun's angle of incidence `i`: `None` by default, `(0.06, 0.25)` for the Moon |
 | `stability_maxdt(dz, s=0.5, temperatures=None)` | the largest stable `dt` over every interior node; with `temperatures=(lowest, highest)` in K, the one that holds at any of them for a ground that changes with temperature |
 | `layers`, `facets` | the shape the arrays broadcast to |
-| `Ground.graded(prop, facets, dz, depth, ratio=1.2)` | a column graded with depth: three layers `dz` thick, then each `ratio` times the one above, down past `depth` |
+| `Ground.graded(prop, facets, dz, depth, ratio=1.2, conductivity=None, density=None)` | a column graded with depth: three layers `dz` thick, then each `ratio` times the one above, down past `depth`. For a material that changes with depth, `conductivity` and `density` one a layer, the material's own at each layer's depth |
+| `Ground.graded_depths(dz, depth, ratio=1.2)` | those layers' depths (m), the surface at 0 |
 
 The arrays are numpy's, changed in place. Assigned whole, any shape that
 broadcasts is kept as it is: a number for the body, `(facets,)` the same all
@@ -1788,6 +1802,36 @@ surface's. Checked on a heat flow through such a ground, which has a closed
 form: within 0.011 K with 41 layers and 0.003 K with 81; and on a column that
 radiates nothing, which gains the heat it absorbs within 0.03 %.
 
+A body of one material takes the same laws on its `Properties`, without a
+`Ground`: `prop.radiative_conductivity`, `prop.heat_capacity_polynomial`,
+and `prop.stability_maxdt(dz, temperatures=(lowest, highest))`. It is then
+stepped as the ground of one material that it is, to the bit, on the CPU and
+on the GPU, and a `Ground` made from it has its laws.
+
+A regolith also reflects more of a low Sun. `albedo_incidence = (a, b)`, on
+a `Properties` or a `Ground`, makes the albedo grow with the Sun's angle of
+incidence `i`, `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`
+(Keihm 1984; Hayne et al. 2017): `(0.06, 0.25)` for the Moon, whose albedo of
+0.12 at normal incidence is 0.18 at 45 degrees and 0.85 at the horizon. It is
+read where the sunlight is computed from the Sun's direction: `solar_bc`,
+`insolation`, and `GpuStepper.step_sun` and `insolate`. What facets send to
+one another (`kalast.tpm.exchange`) and the craters of a rough surface take
+the albedo at normal incidence, and the exchange inside the GPU's loop
+refuses a body with the law.
+
+The Moon's regolith is also denser and more conductive with depth. A graded
+ground takes such a material by depth:
+
+```python
+z = core.Ground.graded_depths(dz, 2.0)                     # the layers' depths (m)
+density = 1800.0 - 700.0 * numpy.exp(-z / 0.06)
+conductivity = 3.4e-3 - (3.4e-3 - 7.4e-4) * (1800.0 - density) / 700.0
+ground = core.Ground.graded(moon, facets, dz, 2.0, conductivity=conductivity, density=density)
+```
+
+`examples/moon/equator.py` is that ground through a lunar day, on the CPU or
+the GPU, beside Diviner's temperatures.
+
 The conduction keeps the heat flow continuous where the material changes:
 the balance of what crosses the boundaries above and below each layer,
 `rho c_i (T_i' - T_i) / dt = [k_{i+1/2} (T_{i+1} - T_i) - k_{i-1/2} (T_i - T_{i-1})] / dz^2`,
@@ -1811,11 +1855,22 @@ for _ in range(steps):
 
 | `scheme` | order in time | stable | |
 |---|---|---|---|
-| `"explicit"` | 1 | while `D dt / dz**2 <= 1/2` | the three calls, to the bit |
+| `"explicit"` | 1 | while `D dt / dz**2 <= 1/2` | the three calls, with what a step cannot add to a temperature kept for the next (below) |
 | `"rkc"` | 1 | about `stages**2` times further | `stages` explicit stages a step (Runge-Kutta-Chebyshev); `Stepper.rkc_stages(speedup)` gives the fewest for a step `speedup` times the explicit one's |
 | `"backward-euler"` | 1 | at any step | damps what a step cannot resolve |
 | `"crank-nicolson"` | 2 | at any step | the most accurate at a given step |
 | `"bdf2"` | 2 | at any step | damps what a step cannot resolve; its first step is a backward-Euler one |
+
+A `Stepper` keeps, for every scheme, the part of a step that a temperature
+cannot hold: in single precision a temperature near 300 K is known to
+3e-5 K, and a layer much thinner than the problem asks for changes by less
+at each step. The three calls remember nothing between two steps, so with
+one `Properties` such a column stands still under them: a slab of 1000
+layers of 0.1 mm stepped at its limit was 2.5 K from its solution after
+40 h. Stepped by `core.Stepper("explicit")` it is within one spacing of a
+float of it (a `Ground` keeps the same for the three calls). Layers whose
+steps are large against their temperatures are stepped as before, to the
+bit. Or build kalast in double precision (`kalast.Float`).
 
 | | |
 |---|---|
@@ -1844,6 +1899,13 @@ that cuts the light at once is followed without ringing. One `Stepper` a
 body: it keeps what its steps could not add to the temperatures in single
 precision, so that a deep layer changing by less than float32 holds does not
 drift.
+
+The older solvers on node depths, `kalast.tpm.explicit.Solver` and
+`kalast.tpm.implicit.Solver`, with `kalast.tpm.routine`'s coefficients and
+stepping and `kalast.tpm.nonuniform`'s heat1d grid and laws, keep their names
+and their numbers, computed in the core. They step nodes by the
+variable-spacing second difference, where a `Stepper` steps layers by the
+heat crossing between them. For new work, `Stepper`.
 
 ### `GpuStepper` — the same steps on the GPU
 
@@ -1876,9 +1938,12 @@ t = gpu.download()                     # a readback: for a result, not every ste
 
 The CPU and the GPU do the same arithmetic in float32 and differ by
 rounding: within 0.0001 K on one material and 0.003 K on a graded ground
-with the Moon's laws and its heat flow, by every scheme, over a day. A deep
-layer does not drift there either: after 6,400 steps the two are within
-0.0005 K.
+with the Moon's laws and its heat flow, by every scheme, over a day. Both
+keep what a float cannot hold of each step, so that the thick layers of a
+graded column, which move by less than a float's spacing a step, settle as
+they would in float64. On the GPU that remainder is taken from the floats'
+bits: written as a sum, Metal's compiler removed it (to 0.5.15), and the
+deep layers stood still or moved by whole spacings.
 
 The GPU cannot refuse a step. One past what the explicit scheme or RKC
 reaches is refused before it is sent, from the ground as given; for a ground
@@ -1887,6 +1952,46 @@ that changes with temperature the limit is the script's to keep
 
 `GpuTpm` is the earlier GPU model, for the explicit scheme on one material:
 the scripts that use it are unchanged.
+
+### The GPU loop on the GPU: shadows and exchange without a readback
+
+Built on the window's own GPU, the thermal model's GPU parts take the
+renderer's shadows where they are, and the exchange between bodies runs
+inside the stepping; nothing is read back until a result is asked for:
+
+```python
+from kalast._rs.tpm.gpu import GpuExchange, GpuStepper
+app.step()                                       # the window open
+ctx = sim.gpu_context()
+gpu = [GpuStepper(ground, layers, n, dz, scheme="bdf2", context=ctx) for n in facets]
+for b, g in enumerate(gpu):
+    g.set_geometry(centres[b], normals[b])
+    sim.shadows_into(b, g)                       # each frame's lit fractions, into g on the GPU
+exch = GpuExchange(vf, albedo, emissivity, context=ctx)   # vf over both bodies' facets
+while app.running:
+    ...                                          # pose the bodies, move the Sun
+    app.step()                                   # the frame drawn, its shadows written
+    for g, sun in zip(gpu, suns):                # the Sun in each body's frame
+        g.insolate(sun, au)
+    exch.exchange(gpu)                           # what each facet receives from the others, added
+    for g in gpu:
+        g.step_flux(dt)
+t = gpu[0].download()                            # when a result is wanted
+```
+
+| | |
+|---|---|
+| `sim.gpu_context()` | the window's GPU as a `GpuContext`, after the first `step()`: a `GpuStepper`, `GpuExchange`, `GpuCraterColumns` built on it runs where the renderer's results are. In the browser, the only GPU a script has |
+| `sim.shadows_into(body, target)` | each frame the window draws, `body`'s per-facet lit fractions written into `target` -- a `GpuStepper` or a `GpuCraterColumns` of that body, on `gpu_context()` -- on the GPU: what `set_lit` would be given, from the shadow maps or the ray mode as `config.shadows.method` says. `None` stops it |
+| `GpuStepper.insolate(sun_pos, au)` | the sunlight each facet absorbs written where a step reads it, without the step |
+| `GpuExchange.exchange(steppers, craters=None, bounces=0, tolerance=1e-6)` | each body's sunlight and surfaces gathered from its stepper, the reflections followed, and what each facet absorbs added to its stepper's flux; `craters`, one or `None` a body, given it as what other facets send |
+| `GpuStepper.step_flux(dt)` | a step from the fluxes already on the GPU |
+
+The same as the host's way within rounding: a stepper fed by `shadows_into`
+against one fed by `facet_shadow` read back and `set_lit`, and two plates
+warming each other through `exchange` against the exchange computed on the
+CPU between steps (0.0001 K after 200 steps). See
+`notes/2026-11-24_tpm_roughness/`.
 
 ### `sim.facet_incidence(body)` — the Sun on each facet, no shadow
 
@@ -1941,7 +2046,9 @@ stepper.step(t, (1 - albedo) * sunlight + scattered + thermal, prop, dt, dz)
 | `ViewFactors.from_dense(matrix, threshold=1e-7)` | from a full `(n, n)` matrix, leaving out what is at or under `threshold` |
 | `ViewFactors.from_csr(data, indices, indptr, columns)` | from sparse rows, as `scipy.sparse.csr_matrix` holds them |
 | `ViewFactors.exact(triangles)` | every pair of an `(n, 3, 3)` array of triangles by `mesh.view_factor_exact`, with nothing looked for between two of them: for surfaces that all see each other, and as a reference |
+| `ViewFactors.visible(triangles, points=4, threshold=1e-7, probe=True)` | every pair that see each other, a third facet in the way counted -- the body's own relief or the other body: the exact factor times the share of the rays between `points` points on each (1, 4 or 16) that nothing crosses, each ray weighed by the factor's integrand. With `probe`, four rays first and the rest where they disagree. Every body's triangles in one frame. The CPU's twin of the hemicube |
 | `.shape`, `.nnz`, `.row_sums()`, `.dot(x)`, `.csr()` | what it holds; a row's sum is the share of a facet's radiation that reaches another facet |
+| `.block(first, count)`, `ViewFactors.hstack(parts)`, `ViewFactors.vstack(parts)` | the columns `first` to `first + count` (one body's), numbered from 0; parts side by side (the same rows) or one under the other (the same columns) |
 | `absorbed(vf, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1e-6)` | `(scattered, thermal)`, W/m2 absorbed by each facet: the sunlight the others scatter, `(1 - A_i) sum_j F_ij J_j`, and their thermal radiation, `e_i sum_j F_ij J_j` |
 
 `vf` has a row and a column for **each facet of every body**: what two bodies send to each other
@@ -1973,8 +2080,164 @@ have settled, so with `bounces=0` the passes are counted beforehand, enough to b
 under `tolerance` (`gpu.passes(bounces, tolerance)` says how many). Pass `context` to share a device
 with `GpuStepper`.
 
-`kalast.tpm.heating` holds the same two terms in Python, with the reflections followed on one
-body's own facets only; it gives the same numbers where the two overlap and will become a wrapper.
+`ViewFactors.visible` on a crater in a plane (2,048 facets, `res/plane_crater_1024-5000_h=0.437.obj`):
+2.8 s on the laptop's cores; each facet's share sent to the crater within 0.0003 of the GPU hemicube's at the
+median and 0.004 at most, each factor over 1e-3 within 2 % at the median (the hemicube's are from each facet's
+centre). Inside a box with a box in it, every facet sends all it radiates to some facet within 0.9 % at 16 points,
+all rays traced. See `notes/2026-11-24_tpm_roughness/`.
+
+`kalast.tpm.heating` keeps the older form of the same two terms, one body's rows over every body's
+columns, the reflections followed on its own facets only. It computes in the core too, and gives the
+same numbers where the two overlap.
+
+### `kalast.tpm.roughness` — two ways of modelling roughness
+
+Relief smaller than a facet makes a surface beam its heat back toward the Sun and keep it through the night. kalast
+models it two ways, on the same spherical crater (opening angle `gamma_deg`, 180 a hemisphere; `density`, the share
+of each facet it covers), each on the CPU and the GPU:
+
+| | `Crater` (Kuehrt) | `CraterColumns` |
+|---|---|---|
+| what | a ratio applied to what a smooth facet sends toward a detector | craters that are part of the ground, a column under each element |
+| temperatures | the smooth surface's, the crater's at equilibrium | each element's, with its history |
+| night, eclipses | no correction | the elements cool as columns do |
+| GPU | `kalast._rs.tpm.gpu.GpuCrater` | `kalast._rs.tpm.gpu.GpuCraterColumns` |
+
+**Kuehrt's correction** (Giese & Kuehrt 1990, Lagerros 1996, Mueller 2007):
+
+```python
+from kalast.tpm import roughness
+crater = roughness.Crater(gamma_deg=180.0, density=0.5, emissivity=0.9, albedo=0.1, rh=1.5, wavelength=10.27e-6)
+r = crater.corrections(normals, sun, det)       # one a facet: multiply the smooth radiance by it
+r, crater_flux, flat_flux = crater.correction(incidence, emission, psi)
+```
+
+`Crater.angles(normal, sun, det)` gives the three angles `correction` takes. Beyond 75 degrees of emission the ratio
+is not to be trusted (`notes/2026-08-27_conduction_solvers/`).
+
+**Craters in the boundary condition:**
+
+```python
+craters = roughness.CraterColumns(normals, gamma_deg=180.0, density=0.5, rings=4)   # 64 elements a crater
+t = core.columns(layers, facets, t0)                    # the facets' flat parts
+tc = core.columns(layers, craters.columns, t0)          # the elements', element k of facet f at f * elements + k
+ground_c = craters.ground(ground)                       # their ground: each facet's column for each element
+for _ in range(steps):
+    stepper.step(t, (1 - albedo) * flux * cosi * lit, ground, dt, dz)
+    stepper_c.step(tc, craters.absorbed(sun, flux, tc[0], ground, lit=lit), ground_c, dt, dz)
+seen = craters.radiance(observer, t[0], tc[0], ground, wavelength=10.27e-6)   # per facet, per unit area
+```
+
+| | |
+|---|---|
+| `CraterColumns(normals, gamma_deg=180.0, density=0.25, rings=4)` | a crater under each facet of `normals` (`(facets, 3)`, the body's frame), `4 rings**2` elements of equal area |
+| `elements`, `columns`, `self_view`, `centres`, `frames` | its shape: `columns = facets * elements`; `self_view`, `S = sin(gamma / 4)**2`, the share of what an element radiates that the crater takes back |
+| `ground(prop)` | the elements' `Ground`, or `prop` itself for one `Properties` |
+| `absorbed(sun, flux, temperature, prop, lit=None, scattered=None, thermal=None)` | what each element absorbs (W/m2): the sunlight `flux` (W/m2 at the body) from the direction `sun`, past the rim, and the crater's scattered sunlight and thermal radiation, its reflections to every order; `temperature` the elements' surfaces; `lit` each facet's lit fraction; `scattered`, `thermal` what other facets send, as `exchange.absorbed` gives it |
+| `equilibrium(sun, flux, prop, ...)` | `(flat, elements)` without conduction: Lagerros (1998, equation 18) |
+| `radiance(observer, surface, temperature, prop, wavelength=None)` | what each facet sends toward `observer`, per unit of its area: `(1 - density)` of its flat part's `e B(T) cos(e)` and `density` of its crater's, seen through the opening; at `wavelength` (m) or over all of them. Times each facet's area over the distance squared, summed, it is the disc's flux |
+| `seen(direction)` | each element's share of light from `direction` that the rim lets through, `(columns,)` |
+
+Each element's share of the sunlight is integrated exactly over the part the rim leaves lit, whatever the number of
+elements: together they take the sunlight crossing the opening, `cos(i) (1 - S)` a unit area of crater. What the
+number of elements limits is how finely the temperatures vary: without conduction the columns come to Kuehrt's
+integral at first order, 0.8 % at most at 8 rings and 0.2 % at 32. Over a settled turn with conduction the crater
+sends out 0.999995 of what it takes. The crater's own light is that of the step before: a lag of 1.4 K at most at
+400 steps a turn where the shadow moves, half at twice the steps. See `notes/2026-11-24_tpm_roughness/`.
+
+**On the GPU**, the elements' columns step without crossing to the host:
+
+```python
+from kalast._rs.tpm.gpu import GpuContext, GpuCraterColumns, GpuStepper
+ctx = GpuContext()
+flat = GpuStepper(ground, layers, facets, dz, scheme="bdf2", context=ctx)
+gpu = GpuCraterColumns(craters, ground, layers, dz, scheme="bdf2", context=ctx)
+gpu.upload(tc)
+for _ in range(steps):
+    flat.step_sun(sun_pos, au, dt)
+    gpu.step_sun(sun, flux, dt)                 # sun: a direction, flux: W/m2 at the body
+seen = gpu.radiance(observer, flat, wavelength=10.27e-6)
+```
+
+`set_lit(lit)` and `set_incoming(scattered, thermal)` give it the shadows and what other facets send; `absorbed(sun,
+flux)` reads back what the elements absorb, for a comparison. Within 3e-5 of the CPU's `absorbed`, and within
+0.005 K of its columns after a turn. `GpuCrater(crater).corrections(normals, sun, det)` and `correction_many` are
+`Crater`'s on the GPU: within 1e-4, but where one of its nodes lies on the rim's shadow to within the rounding,
+by that node's share, up to a thousandth at its 32 by 32 nodes.
+
+### The thermal image and the disc's thermal flux, CPU and GPU
+
+What an observer sees of the bodies' thermal emission. Each facet sends
+toward the observer, per unit of its area and of solid angle, `S`: a
+Lambertian facet's radiance `L` times the cosine of its emission angle, or
+what `CraterColumns.radiance` gives for a rough one. A pixel looking at a
+facet sees `S / cos(e)`, which is `L` for a Lambertian facet.
+
+```python
+from kalast.tpm import radiance
+band = radiance.BandRadiance(wavelength, response, emissivity=0.95)      # the table, from the Rust core
+L = band(surface)                                                         # one a facet, W/m2/sr
+F = radiance.disc_flux(vertices, indices, L, observer)                    # the sum over the facets, W/m2
+img, facets, F = radiance.thermal_image(vertices, indices, L, pos, dir, up, width, height, fovy=fovy)   # CPU rays
+
+sim.request_thermal_image(L)              # the GPU, through the camera, from the same render as facet_id
+app.step()
+img, F = sim.thermal_image()
+```
+
+A rough surface and the sunlight the surface reflects in the band go into
+`L` before the image or the flux is made:
+
+```python
+E = band.solar_irradiance(dau)                                            # the Sun's in the band, W/m2
+L = radiance.observed(normals, band(surface), sun, det, crater=roughness.Crater(...),
+                      irradiance=E, reflectance=1 - emissivity, lit=lit)
+```
+
+`L = R L_T + rho E cos(i) lit / pi`: `R` is Kuehrt's correction for each
+facet's incidence, emission and azimuth, and the second term what a
+Lambertian facet of reflectance `rho` sends back. `sun` and `det` are the
+directions of the Sun and of the observer in the normals' frame. The
+correction is applied where the emission angle is under `max_emission_deg`
+(75) and the incidence under `max_incidence_deg` (85), and left at 1 beyond:
+near the limb a flat facet's projected area vanishes, and near the
+terminator a flat facet at equilibrium goes cold while the ground of a
+thermal model keeps its heat, so the ratio runs away (12 to 33 at 89.5
+degrees of incidence).
+
+On the GPU `GpuObserved` does the same where the data are:
+
+```python
+rad = GpuRadiance(facets, band.l_table[None].astype("f4"), 30.0, 500.0, context=ctx)
+rad.bind_stepper(stepper)                    # the surfaces, where the stepper keeps them
+seen = GpuObserved(rad, normals)
+seen.bind_stepper(stepper)                   # its lit shares, as sim.shadows_into writes them
+seen.set_reflectance(1 - emissivity)
+rad.run()
+seen.run(sun, det, crater=roughness.Crater(...), irradiance=E)
+sim.request_thermal_image([seen])            # one a body, as GpuRadiance
+```
+
+| | |
+|---|---|
+| `radiance.disc_flux(vertices, indices, seen, observer, lambert=True)` | the flux at `observer`, `sum_f S_f A_f v_f / d_f**2`, `v_f` each facet's share in view (corners and centre, every facet hiding every other); with `lambert`, `seen` is `L` and `S = L cos(e)`, without it is `S` |
+| `radiance.thermal_image(vertices, indices, radiance, pos, dir, up, width, height, fovy=None, half_height=None, distance=0)` | `(image, facets, flux)` on the CPU: a ray through each pixel to the nearest facet, as the renderer's camera has it, row 0 at the top; `fovy` for a perspective camera, `half_height` for an orthographic one, whose flux is over `distance**2` |
+| `sim.request_thermal_image(radiance, band=0, distance=0)`, `sim.thermal_image()` | the same on the GPU, after the step: `radiance` one value a facet of every body, or one `GpuRadiance` a body on `sim.gpu_context()` (`run()` first, nothing crossing to the GPU). Flat meshes, as `facet_id` |
+| `radiance.observed(normals, thermal, sun, det, crater=None, irradiance=0, reflectance=None, lit=None, max_emission_deg=75, max_incidence_deg=85)` | each facet's radiance as a pixel sees it, with a rough surface's correction and the reflected sunlight: for `thermal_image`, `disc_flux` (with `lambert`) and `sim.request_thermal_image` |
+| `BandRadiance.solar_irradiance(dau, temperature=5772)` | the Sun's irradiance in the band at `dau` AU (W/m2), the Sun a black body at `temperature`; in the thermal infrared the Sun is some 5000 K bright |
+| `GpuObserved(radiance, normals, band=0)` | `observed` on the GPU, from a `GpuRadiance` on the same context: `set_lit(lit)` or `bind_stepper(stepper)`, `set_reflectance(r)`, `run(sun, det, crater=None, irradiance=0, max_emission_deg=75, max_incidence_deg=85)`, and `compute(...)` for the values |
+| `kalast._rs.tpm.radiance.Band(wavelength, response, emissivity, t_min, t_max, n_table)` | the band's table on the CPU, what `BandRadiance` wraps: `radiance`, `exact`, `brightness_temperature`, `solar_irradiance`, `table` |
+| `GpuRadiance.bind_stepper(stepper)`, `GpuRadiance.run()` | the radiance from a `GpuStepper`'s surfaces where they are, and computed without a readback |
+
+Measured on an icosphere of 5,120 facets, its radiance varying over it
+(`tests/test_thermal_image.py`): the GPU's image the CPU's on 99.8 % of its
+pixels (the rest on edges between facets), the two images' fluxes the same,
+and both within 1e-4 of the sum over the facets. The band's integral is
+numpy's to 1e-15, its table within 9e-5 of it between nodes, and the GPU's
+reading of the table within 7e-7 of the CPU's. `GpuObserved` is within 3e-4
+of `observed` at most (one node of Kuehrt's quadrature on the rim's shadow)
+and 1e-8 at the median, and the rough image with sunlight has the CPU's flux.
+See `notes/2026-11-24_tpm_roughness/` and `notes/2026-12-02_tpm_open_items/`.
 
 ## `kalast.astro` — an orbit about the Sun
 
@@ -2054,8 +2317,8 @@ phase-curve effect. On a **normalised rotation curve** it is negligible at
 opposition and 23 mmag rms at 20° phase, where it changes the *amplitude* by
 15%, so it does not divide out and it maps straight onto a fitted axis ratio.
 
-Do not confuse it with `kalast.tpm.roughness`, which is the Kuehrt crater
-correction on the *thermal* side.
+Do not confuse it with `kalast.tpm.roughness`, the crater models on the
+*thermal* side.
 
 **The other half is the lit and visible fractions**, which are quantised to
 quarters today. `notes/2026-09-10_polygonal_shadowing_assessment/` measures
@@ -2089,7 +2352,29 @@ out over a rotation and it is the only one that survives 3.1M facets. **Use
 this one for photometry**, where the quantisation is worth 0.7–40 mmag and
 this brings it to 0.07. Both measured in
 `examples/analytical/shadow_quantisation.py`; see
-`notes/2026-09-10_polygonal_shadowing_implemented/`.
+`notes/2026-09-10_polygonal_shadowing_implemented/`. It gives what nothing
+hides along the direction whichever way a facet faces: multiply by the
+facet's `max(cos, 0)`.
+
+**With the Sun a disc, on the CPU**, as the GPU's ray mode traces it
+(`config.shadows.method = "rays"`):
+
+```python
+lit = sh.lit_fractions_disc(vertices, indices, sun, radius=6.957e8, samples=64, probe=16, facets=None)
+```
+
+Each facet's three corners and its centre, each seeing the share of the
+limb-darkened disc its rays reach: `samples` rays a point, each carrying the
+same share of the disc's light, turned for each point as the GPU turns
+them, `probe` of them first and the rest where they disagree; a point Sun
+(`radius` 0) takes one ray a point. `sun` is the Sun's centre, in the frame of
+`vertices`, which are every body's: the body's own relief and the other body
+both shadow. `facets=(first, count)` is one body's run of facets, for the
+pattern to turn as the GPU's does for that body. 0 for a facet facing away.
+Through a tree of the triangles' boxes (`kalast::rays`), on every core: 2,048
+facets of a crater in 0.02 s with 64 rays a point. On the edge of a wall's
+shadow it sees half the disc, and with a point Sun it is the exact clipping
+wherever a facet facing the Sun is wholly lit or wholly dark.
 
 ## `kalast.lightcurve` — the disc integral
 

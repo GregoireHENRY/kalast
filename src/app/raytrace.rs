@@ -630,12 +630,74 @@ impl RayTracing {
         probe: u32,
         guide: Option<&wgpu::Buffer>,
     ) -> Vec<f32> {
-        let n = mesh.n_facets();
-        let Some(mat) = self.mats.get(body) else {
+        let Some((mut encoder, out)) = self.facet_shadows_encode(device, body, mesh, sun, sun_radius, samples, probe, guide) else {
             return vec![];
         };
+        let size = out.size();
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ray-traced facet shadows, read"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        queue.submit(Some(encoder.finish()));
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+            .unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let answer = bytemuck::cast_slice::<u8, f32>(&data).to_vec();
+        drop(data);
+        read.unmap();
+        answer
+    }
+
+    /// `facet_shadows` kept on the GPU: each facet's lit fraction written
+    /// into each of `targets` (`sim.shadows_into`), nothing read back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn facet_shadows_into(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        body: usize,
+        mesh: &crate::app::gpu::MeshBuffer,
+        sun: [f32; 3],
+        sun_radius: f32,
+        samples: u32,
+        probe: u32,
+        guide: Option<&wgpu::Buffer>,
+        lit: &crate::app::facet_lit::FacetLit,
+        targets: &[&wgpu::Buffer],
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        if let Some((mut encoder, out)) = self.facet_shadows_encode(device, body, mesh, sun, sun_radius, samples, probe, guide) {
+            lit.encode(device, &mut encoder, &out, crate::app::facet_lit::Raw::Rays, mesh.n_facets(), targets);
+            queue.submit(Some(encoder.finish()));
+        }
+    }
+
+    /// The facet pass in an encoder not yet submitted, and the buffer it
+    /// writes, each facet's share of the Sun hidden.
+    #[allow(clippy::too_many_arguments)]
+    fn facet_shadows_encode(
+        &self,
+        device: &wgpu::Device,
+        body: usize,
+        mesh: &crate::app::gpu::MeshBuffer,
+        sun: [f32; 3],
+        sun_radius: f32,
+        samples: u32,
+        probe: u32,
+        guide: Option<&wgpu::Buffer>,
+    ) -> Option<(wgpu::CommandEncoder, wgpu::Buffer)> {
+        let n = mesh.n_facets();
+        let mat = self.mats.get(body)?;
         if n == 0 {
-            return vec![];
+            return None;
         }
         let (groups_x, groups_y, stride) = crate::gpu::Context::dispatch_2d(n as u64);
         let m = mat.to_cols_array_2d();
@@ -664,12 +726,6 @@ impl RayTracing {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ray-traced facet shadows, read"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ray-traced facet shadows"),
             layout: &self.facets_layout,
@@ -692,18 +748,7 @@ impl RayTracing {
             pass.set_bind_group(0, Some(&group), &[]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
-        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
-        queue.submit(Some(encoder.finish()));
-        let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
-            .unwrap();
-        let data = slice.get_mapped_range().unwrap();
-        let answer = bytemuck::cast_slice::<u8, f32>(&data).to_vec();
-        drop(data);
-        read.unmap();
-        answer
+        Some((encoder, out))
     }
 }
 

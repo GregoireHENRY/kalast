@@ -14,6 +14,12 @@ struct Sun {
     stride: u32,
     // Where a facet's properties are: `facet * facet_stride * 2`, 0 or 1.
     facet_stride: u32,
+    // The albedo's growth with the angle of incidence i, `A(i) = A0 + a (i / 45 deg)^3 + b (i / 90 deg)^8`
+    // (`Laws::albedo`): zeros for an albedo that does not change.
+    albedo_a: f32,
+    albedo_b: f32,
+    _pad0: f32,
+    _pad1: f32,
 };
 
 @group(0) @binding(0) var<uniform> sun: Sun;
@@ -27,7 +33,7 @@ struct Sun {
 // One a facet: what it absorbs (W/m2).
 @group(0) @binding(5) var<storage, read_write> flux: array<f32>;
 
-/// `S (1 - A) cos(i) lit / r^2` for each facet.
+/// `S (1 - A(i)) cos(i) lit / r^2` for each facet.
 @compute @workgroup_size(64)
 fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
     let f = gid.y * sun.stride + gid.x;
@@ -41,6 +47,13 @@ fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = length(v);
     let cosi = max(dot(nrm, v / d), 0.0);
     let r = d / sun.au;
-    let absorbs = facet_props[f * sun.facet_stride * 2u + 1u];
+    var absorbs = facet_props[f * sun.facet_stride * 2u + 1u];
+    if (sun.albedo_a != 0.0 || sun.albedo_b != 0.0) {
+        let i = acos(clamp(cosi, 0.0, 1.0));
+        let x = i / 0.78539816339744831;
+        let y = i / 1.5707963267948966;
+        let y4 = (y * y) * (y * y);
+        absorbs = max(absorbs - sun.albedo_a * x * x * x - sun.albedo_b * y4 * y4, 0.0);
+    }
     flux[f] = sun.constant * absorbs * cosi * lit[f] / (r * r);
 }

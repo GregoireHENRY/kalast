@@ -1,0 +1,15 @@
+kalast, converged, for reference                               max  385.19 midnight  100.25 min  93.73 mean  210.86; 0.13 m  251.7  0.5 m  252.9
+heat1d m 10, n 4, as it is                                     max  385.28 midnight   99.11 min  92.63 mean  210.28; 0.13 m  254.67 0.5 m  254.00
+heat1d m 10, n 4, the gradient for unequal layers              max  385.18 midnight  101.14 min  94.61 mean  211.25; 0.13 m  254.88 0.5 m  254.04
+heat1d m 40, n 4, as it is                                     max  385.31 midnight   97.32 min  91.01 mean  209.38; 0.13 m  253.33 0.5 m  253.48
+heat1d m 40, n 4, the gradient for unequal layers              max  385.20 midnight  100.09 min  93.62 mean  210.78; 0.13 m  253.67 0.5 m  253.54
+heat1d m 10, n 20, as it is                                    max  385.19 midnight  101.37 min  94.80 mean  211.42; 0.13 m  253.67 0.5 m  253.46
+heat1d m 10, n 20, the gradient for unequal layers             max  385.17 midnight  101.76 min  95.17 mean  211.62; 0.13 m  253.70 0.5 m  253.47
+heat1d m 40, n 20, as it is                                    max  385.21 midnight  100.07 min  93.58 mean  210.78; 0.13 m  252.32 0.5 m  253.03
+heat1d m 40, n 20, the gradient for unequal layers             max  385.19 midnight  100.60 min  94.08 mean  211.05; 0.13 m  252.40 0.5 m  253.04
+heat1d m 10, n 4, as it is, stepped 30 years                   max  385.29 midnight   99.42 min  92.99 mean  210.40; 0.13 m  257.02 0.5 m  258.25
+heat1d m 10, n 4, the gradient for unequal layers, stepped 30 years max  385.19 midnight  101.48 min  95.00 mean  211.40; 0.13 m  257.44 0.5 m  258.68
+with the conductivity between two nodes their mean:
+heat1d m 10, n 4, stepped 30 years                             max  385.30 midnight   97.73 min  91.28 mean  209.55; 0.13 m  250.72 0.5 m  251.91
+heat1d m 10, n 4, the gradient for unequal layers too, stepped 30 years max  385.20 midnight   99.72 min  93.25 mean  210.45; 0.13 m  251.21 0.5 m  252.38
+heat1d m 40, n 4, the gradient for unequal layers too, stepped 30 years max  385.19 midnight  100.27 min  93.75 mean  210.87; 0.13 m  251.53 0.5 m  252.75

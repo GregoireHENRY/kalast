@@ -54,9 +54,6 @@ thread_local! {
     static HOOK: RefCell<Option<Rc<Hook>>> = const { RefCell::new(None) };
     /// The `step()`s waiting for a frame, to be resolved by the next.
     static WAITING: RefCell<Vec<js_sys::Function>> = const { RefCell::new(Vec::new()) };
-    /// Every `Ground` Python has made, by the index it knows it by: in the
-    /// engine's memory, which the steps read without a copy.
-    static GROUNDS: RefCell<Vec<kalast::tpm::core::Ground>> = const { RefCell::new(Vec::new()) };
     /// The meshes a script made on their own, `Mesh(path=...)`, known past
     /// `MESH_OWN`; `add_mesh` puts a copy in the scene, as on the desktop.
     /// Dropped as the next script starts.
@@ -85,20 +82,14 @@ pub fn dirty(path: &str) {
     });
 }
 
+/// A `Ground` Python has made, by the index it knows it by: in the engine's
+/// memory, which the steps read without a copy (`tpm`'s store of them).
 fn with_ground<R>(id: usize, f: impl FnOnce(&mut kalast::tpm::core::Ground) -> Result<R, String>) -> Result<R, String> {
-    GROUNDS.with(|g| match g.borrow_mut().get_mut(id) {
-        Some(ground) => f(ground),
-        None => Err(format!("IndexError: no Ground {id}")),
-    })
+    crate::tpm::with(id, f)
 }
 
 fn add_ground(ground: kalast::tpm::core::Ground) -> JsValue {
-    let id = GROUNDS.with(|g| {
-        let mut g = g.borrow_mut();
-        g.push(ground);
-        g.len() - 1
-    });
-    object("Ground", id)
+    object("Ground", crate::tpm::keep(ground))
 }
 
 /// Take the app's handles, before the page's loop takes the app.
@@ -1425,6 +1416,8 @@ fn function(name: &str, args: &js_sys::Array) -> Result<JsValue, String> {
                 set(k, JsValue::from_f64(v as f64));
             }
             set("NEWTON_METHOD_MAX_ITERATION", JsValue::from_f64(NEWTON_METHOD_MAX_ITERATION as f64));
+            // The width of the engine's `Float`, which `kalast.Float` follows: 32 in a page.
+            set("FLOAT_BITS", JsValue::from_f64(FLOAT_BITS as f64));
             for (k, v) in [("SPICE_PICTUR_1", SPICE_PICTUR_1), ("SPICE_PICTUR_2", SPICE_PICTUR_2), ("SPICE_PICTUR_3", SPICE_PICTUR_3)] {
                 set(k, JsValue::from_str(v));
             }
@@ -1527,14 +1520,18 @@ fn function(name: &str, args: &js_sys::Array) -> Result<JsValue, String> {
                 lat.iter().zip(&dec).map(|(&l, &d)| core::mean_incidence(l as Float, d as Float) as f32).collect();
             array_f32(&r, &[r.len()], false)
         }
-        _ => return Err(format!("NotImplementedError: {name} is not in the browser yet: kalast's desktop app has it")),
+        // The thermal model's newer parts: `tpm.rs`.
+        _ => {
+            return crate::tpm::function(name, args)?
+                .ok_or_else(|| format!("NotImplementedError: {name} is not in the browser yet: kalast's desktop app has it"));
+        }
     })
 }
 
-/// A body's `Properties` from its seven numbers.
+/// A body's `Properties` from its numbers: its seven fields, and its laws
+/// after them where it has some (`tpm::props`).
 fn props(v: &JsValue) -> Result<kalast::tpm::properties::Properties, String> {
-    let p = floats::<7>(v, "prop")?.map(|x| x as Float);
-    Ok(kalast::tpm::properties::Properties::new(p[0], p[1], p[2], p[3], p[4], p[5], p[6]))
+    crate::tpm::props(v)
 }
 
 fn props_value(p: &kalast::tpm::properties::Properties) -> JsValue {
@@ -1589,12 +1586,16 @@ pub fn py_tpm_solar_bc_ground(t: &mut [f32], layers: usize, dau: f32, cosi: &[f3
 }
 
 /// `heat_conduction` with a `Ground`, which carries what its steps leave
-/// over from one to the next.
+/// over from one to the next, for each array by the address of its values:
+/// stepped at the place kept for the script's array `token`
+/// (`tpm::at_its_place`), numpy's memory having no address of its own here.
 #[wasm_bindgen]
-pub fn py_tpm_heat_conduction_ground(t: &mut [f32], layers: usize, ground: usize, dt: f32, dz: f32) -> Result<(), JsValue> {
-    let t = columns(t, layers)?;
-    with_ground(ground, |g| {
-        kalast::tpm::core::heat_conduction(t, &*g, dt as Float, dz as Float).map_err(|e| format!("ValueError: {e}"))
+pub fn py_tpm_heat_conduction_ground(t: &mut [f32], layers: usize, ground: usize, dt: f32, dz: f32, token: f64) -> Result<(), JsValue> {
+    crate::tpm::at_its_place(ground, token, t, |t| {
+        let t = crate::tpm::columns(t, layers)?;
+        with_ground(ground, |g| {
+            kalast::tpm::core::heat_conduction(t, &*g, dt as Float, dz as Float).map_err(|e| format!("ValueError: {e}"))
+        })
     })
     .map_err(fail)
 }
@@ -1617,7 +1618,7 @@ fn ground_get(id: usize, name: &str) -> Result<JsValue, String> {
             "density" => node(&g.density),
             "heat_capacity" => node(&g.heat_capacity),
             "stability_maxdt" | "__repr__" => method(),
-            _ => return Err(no_attribute("Ground", name)),
+            _ => return crate::tpm::ground_get(g, name).ok_or_else(|| no_attribute("Ground", name)),
         })
     })
 }
@@ -1625,6 +1626,10 @@ fn ground_get(id: usize, name: &str) -> Result<JsValue, String> {
 /// A property of a `Ground`, given whole by `_page.py`: one a facet, or one
 /// a layer and a facet.
 fn ground_set(id: usize, name: &str, v: &JsValue) -> Result<(), String> {
+    // Its laws first, which take `None`.
+    if with_ground(id, |g| crate::tpm::ground_set(g, name, v))? {
+        return Ok(());
+    }
     let values: Vec<Float> = float_vec(v, name)?.into_iter().map(|x| x as Float).collect();
     with_ground(id, |g| {
         let (layers, facets) = g.dim();
@@ -1654,10 +1659,18 @@ fn ground_call(id: usize, name: &str, args: &js_sys::Array) -> Result<JsValue, S
     with_ground(id, |g| {
         let (layers, facets) = g.dim();
         Ok(match name {
+            // `stability_maxdt(dz, s=0.5, temperatures=None)`.
             "stability_maxdt" => {
                 let dz = number(&arg(args, 0), "dz")? as Float;
                 let s = arg(args, 1).as_f64().unwrap_or(0.5) as Float;
-                JsValue::from_f64(g.stability_maxdt(dz, s).map_err(|e| format!("ValueError: {e}"))? as f64)
+                let between = arg(args, 2);
+                let dt = if absent(&between) {
+                    g.stability_maxdt(dz, s)
+                } else {
+                    let t = floats::<2>(&between, "temperatures")?;
+                    g.stability_maxdt_between(dz, s, t[0] as Float, t[1] as Float)
+                };
+                JsValue::from_f64(dt.map_err(|e| format!("ValueError: {e}"))? as f64)
             }
             "__repr__" => JsValue::from_str(&format!("Ground({layers} layers, {facets} facets)")),
             _ => return Err(no_attribute("Ground", name)),

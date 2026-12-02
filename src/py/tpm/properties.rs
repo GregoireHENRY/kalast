@@ -40,8 +40,67 @@ impl Properties {
                 thermal_inertia,
                 conductivity,
                 diffusivity,
+                laws: Default::default(),
             })),
         }
+    }
+
+    /// `chi` in `k(T) = k_c (1 + chi (T / 350)**3)`, the conductivity of a
+    /// regolith with the part that radiation between its grains carries:
+    /// `k_c` is `conductivity`. 2.7 for the Moon (Hayne et al. 2017); 0, the
+    /// default, for a conductivity that does not change with temperature.
+    /// As `Ground.radiative_conductivity`, for a body of one material.
+    #[getter]
+    fn radiative_conductivity(&self) -> Float {
+        self.inner.borrow().laws.radiative
+    }
+
+    #[setter]
+    fn set_radiative_conductivity(&self, chi: Float) -> PyResult<()> {
+        self.inner.borrow_mut().laws.set_radiative(chi).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The heat capacity as a polynomial of the temperature, `c(T) = a[0] +
+    /// a[1] T + ... + a[4] T**4` (J/kg/K), in place of `heat_capacity`: up
+    /// to five coefficients, from the constant up. `None`, the default, for
+    /// `heat_capacity` as it is. As `Ground.heat_capacity_polynomial`.
+    #[getter]
+    fn heat_capacity_polynomial(&self) -> Option<Vec<Float>> {
+        self.inner.borrow().laws.heat_capacity.map(|a| a.to_vec())
+    }
+
+    /// :pytype: Sequence[float] | None
+    #[setter]
+    fn set_heat_capacity_polynomial(&self, v: Option<Vec<Float>>) -> PyResult<()> {
+        self.inner.borrow_mut().laws.set_heat_capacity(v.as_deref()).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// `(a, b)` of an albedo that grows with the Sun's angle of incidence
+    /// `i`, `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`: `(0.06,
+    /// 0.25)` for the Moon (Hayne et al. 2017, equation A8). `None`, the
+    /// default, for an albedo that does not change. As
+    /// `Ground.albedo_incidence`.
+    #[getter]
+    fn albedo_incidence(&self) -> Option<(Float, Float)> {
+        let laws = self.inner.borrow().laws;
+        (laws.albedo != [0.0, 0.0]).then_some((laws.albedo[0], laws.albedo[1]))
+    }
+
+    /// :pytype: tuple[float, float] | None
+    #[setter]
+    fn set_albedo_incidence(&self, v: Option<(Float, Float)>) -> PyResult<()> {
+        self.inner.borrow_mut().laws.set_albedo(v.map(|(a, b)| [a, b])).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The largest stable time step (s) of the explicit scheme for layers
+    /// `dz` (m) apart, `s = 1/2` its limit. For a material that changes
+    /// with temperature (`radiative_conductivity`,
+    /// `heat_capacity_polynomial`), give the `temperatures` it will meet,
+    /// `(lowest, highest)` in K: the step is then the one that holds at any
+    /// of them. As `Ground.stability_maxdt`.
+    #[pyo3(signature = (dz, s=0.5, temperatures=None))]
+    fn stability_maxdt(&self, dz: Float, s: Float, temperatures: Option<(Float, Float)>) -> PyResult<Float> {
+        self.inner.borrow().stability_maxdt(dz, s, temperatures).map_err(crate::tpm::core::py::value_error)
     }
 
     #[getter]

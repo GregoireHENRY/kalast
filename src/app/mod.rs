@@ -6,6 +6,7 @@ pub mod settings;
 pub mod place;
 pub mod config;
 pub mod facet_id;
+pub mod facet_lit;
 pub mod frame;
 pub mod gizmo;
 pub mod gui;
@@ -868,6 +869,8 @@ pub fn abi_fingerprint() -> u64 {
     std::mem::size_of::<Tick>().hash(&mut h);
     std::mem::size_of::<hosted::HostApi>().hash(&mut h);
     cfg!(feature = "python").hash(&mut h);
+    // The precision every `Float`, `Vec3` and `Mat4` across the boundary has.
+    cfg!(feature = "use_f64").hash(&mut h);
 
     // Sizes alone are too coarse: a `bool` added to `Shared` fit in existing
     // padding, left the size unchanged, and moved nothing this hash could
@@ -1472,6 +1475,12 @@ impl App {
             &self.config.borrow(),
             &self.simulation.borrow(),
         ));
+        // The thermal model's GPU parts can run where the renderer's results
+        // are (`sim.gpu_context()`).
+        {
+            let w = self.window.as_ref().unwrap();
+            self.simulation.borrow_mut().gpu = Some(Arc::new(crate::gpu::Context { device: w.device.clone(), queue: w.queue.clone() }));
+        }
         // The canvas gave its size before its GPU was there, which
         // `window_event` could do nothing with: the surface takes it now.
         #[cfg(target_arch = "wasm32")]
@@ -4009,6 +4018,8 @@ impl winit::application::ApplicationHandler<crate::app::window::Gpu> for crate::
                         let one_off = sim.facet_shadow_request.take();
                         let every = sim_cfg.borrow().shadows.access_shadow_map;
                         win.facet_wanted = (0..sim.bodies.len()).filter(|&b| every || one_off == Some(b)).collect();
+                        // And the GPU buffers that take a body's lit fractions every frame.
+                        win.facet_targets = sim.facet_lit_targets.clone();
                     }
 
                     // Which iteration this frame is *for*. Running, that is
@@ -4204,6 +4215,13 @@ impl winit::application::ApplicationHandler<crate::app::window::Gpu> for crate::
                         } else {
                             sim.facet_id_result = None;
                         }
+
+                        // The thermal image asked for, from the same render as the facet ids.
+                        sim.thermal_image_result = sim.thermal_image_request.take().and_then(|request| {
+                            let (pixels, w, h) = win.thermal_image(&request.source)?;
+                            let flux = crate::app::simulation::image_flux(&pixels, w, h, &sim.camera.projection, request.distance);
+                            Some((pixels, w, h, flux))
+                        });
 
                         if let Some((x, y)) = sim.facet_pick_request.take() {
                             let (id, offsets) = win.facet_id_at(x, y);

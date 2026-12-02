@@ -1,6 +1,19 @@
+"""heat1d's helpers (Hayne et al. 2017): its column of depths, a property changing between two layers, the
+conductivity and heat capacity that change with temperature, its explicit step and its surface balance. The numbers
+are the Rust core's (`kalast._rs.tpm.nodes`); this module keeps the names scripts call. For new work,
+`kalast.tpm.core.Ground` takes the same laws (`radiative_conductivity`, `heat_capacity_polynomial`)."""
+
 import numpy
 
-from kalast.util import STEFAN_BOLTZMANN
+from kalast._rs.tpm import nodes as _nodes
+
+
+def _elementwise(fn, *args):
+    """`fn` from the core over its arguments broadcast together as numpy would: an array of that shape, or a float."""
+    arrays = numpy.broadcast_arrays(*(numpy.asarray(a, dtype=numpy.float64) for a in args))
+    out = fn(*(numpy.ascontiguousarray(a.ravel()) for a in arrays))
+    shape = arrays[0].shape
+    return out.reshape(shape) if shape else float(out[0])
 
 
 def R350(chi: float = 2.7) -> float:
@@ -26,18 +39,7 @@ def column(d: float, m: int = 10, n: float = 5, b: int = 20) -> numpy.array:
         factor of depth increase as in: dz[i]=dz[i-1]*(1+1/n)
         number of skin depths to bottom layer
     """
-    dz = numpy.zeros(1) + d / m  # thickness of uppermost model layer
-    z = numpy.zeros(1)  # initialize depth array at zero
-    zmax = d * b  # depth of deepest model layer
-
-    i = 0
-    while z[i] < zmax:
-        i += 1
-        h = dz[i - 1] * (1 + 1 / n)  # geometrically increasing thickness
-        dz = numpy.append(dz, h)  # thickness of layer i
-        z = numpy.append(z, z[i - 1] + dz[i])  # depth of layer i
-
-    return z
+    return _nodes.column(float(d), float(m), float(n), float(b))
 
 
 def transition_layers(p1: float, p2: float, H: float, z: numpy.array) -> numpy.array:
@@ -52,7 +54,7 @@ def transition_layers(p1: float, p2: float, H: float, z: numpy.array) -> numpy.a
 
     H=0.07 for the Moon
     """
-    return p2 - (p2 - p1) * numpy.exp(-z / H)
+    return _elementwise(_nodes.transition_layers, p1, p2, H, z)
 
 
 def conductivity(k: float, t: float, r: float = R350_DEFAULT) -> float:
@@ -64,7 +66,7 @@ def conductivity(k: float, t: float, r: float = R350_DEFAULT) -> float:
         temperature (K) [list]
         grain-size related parameter
     """
-    return k * (1 + r * t**3)
+    return _elementwise(_nodes.conductivity_law, k, t, r)
 
 
 def heat_capacity(c: numpy.array, t: numpy.array) -> numpy.array:
@@ -79,7 +81,9 @@ def heat_capacity(c: numpy.array, t: numpy.array) -> numpy.array:
 
     Moon: [8.9093e-9, -1.234e-5, 2.3616e-3, 2.7431, -3.6125]
     """
-    return numpy.polyval(c, t)
+    tt = numpy.asarray(t, dtype=numpy.float64)
+    out = _nodes.polynomial(numpy.ascontiguousarray(c, dtype=numpy.float64), numpy.ascontiguousarray(tt.ravel()))
+    return out.reshape(tt.shape) if tt.ndim else float(out[0])
 
 
 def conduction_1d(
@@ -106,26 +110,22 @@ def conduction_1d(
     t[:-2] is "before" / above / in the past
     t[2:] is "after" / deeper / the future
     """
-    return t[1:-1] + dt / (p[1:-1] * c[1:-1]) * (
-        a * t[:-2] - (a + b) * t[1:-1] + b * t[2:]
-    )
+    t = numpy.ascontiguousarray(t, dtype=numpy.float64)
+    n = t.size
+
+    def spread(v, size):
+        return numpy.ascontiguousarray(numpy.broadcast_to(numpy.asarray(v, dtype=numpy.float64), (size,)))
+
+    return _nodes.heat1d_step(t, spread(p, n), spread(c, n), spread(a, n - 2), spread(b, n - 2), float(dt))
 
 
 def newton_method_fn(
     t: float, f: float, e: float, k: float, subt: numpy.ndarray, r350: float, dx: float
 ) -> float:
-    return (
-        f
-        - STEFAN_BOLTZMANN * e * t**4
-        + conductivity(k, t, r350) * (-subt[1] + 4 * subt[0] - 3 * t) / (2 * dx)
-    )
+    return _elementwise(_nodes.newton_law_fn, t, f, e, k, subt[0], subt[1], r350, dx)
 
 
 def newton_method_dfn(
     t: float, e: float, k: float, subt: numpy.array, r350: float, dx: float
 ) -> float:
-    return (
-        -4 * STEFAN_BOLTZMANN * e * t**3
-        + 3 * k * r350 * t**2 * (-subt[1] + 4 * subt[0] - 3 * t) / (2 * dx)
-        - 3 * conductivity(k, t, r350) / (2 * dx)
-    )
+    return _elementwise(_nodes.newton_law_dfn, t, e, k, subt[0], subt[1], r350, dx)

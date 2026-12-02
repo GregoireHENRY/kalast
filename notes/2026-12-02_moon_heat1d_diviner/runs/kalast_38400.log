@@ -1,0 +1,2 @@
+ours_fine_mid38400: A 0.12 (0.06, 0.25) H 0.06 Ks 0.00074 Kd 0.0034 Sun at 1.0 au, +0.00 deg | 65 layers, top 0.5 mm x1.1, to 1.93 m, 38400 steps a day, 600 days, crank-nicolson (72 s)
+  lat  0.0: max 385.19 midnight 100.23 min 93.72 mean 210.85; 0.13 m 251.71 0.5 m 252.93 0.83 m 253.79 1.30 m 255.01

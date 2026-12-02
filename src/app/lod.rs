@@ -939,7 +939,7 @@ mod tests {
 
     /// An icosphere of `level` subdivisions: facets and their normals.
     fn icosphere(level: u32) -> (Vec<Vec3>, Vec<u32>, Vec<Vec3>) {
-        let g = (1.0 + 5f32.sqrt()) / 2.0;
+        let g = (1.0 + (5.0 as crate::Float).sqrt()) / 2.0;
         let mut v: Vec<Vec3> = [
             (-1.0, g, 0.0), (1.0, g, 0.0), (-1.0, -g, 0.0), (1.0, -g, 0.0), (0.0, -1.0, g), (0.0, 1.0, g),
             (0.0, -1.0, -g), (0.0, 1.0, -g), (g, 0.0, -1.0), (g, 0.0, 1.0), (-g, 0.0, -1.0), (-g, 0.0, 1.0),

@@ -242,6 +242,48 @@ class Simulation:
         each frame, then read this from `after_render`.
         """
         ...
+    def gpu_context(self) -> object:
+        """The GPU the window draws with, as a `GpuContext` for the thermal model's GPU parts. Built on it, a
+        `GpuStepper`, a `GpuExchange` or a `GpuCraterColumns` runs where the renderer's results are, and
+        `shadows_into` feeds it the shadows without a readback. Once the window is open: after the first `step()`.
+        In the browser, the only GPU a script has.
+        """
+        ...
+    def shadows_into(self, body: int, target: object | None = ...) -> None:
+        """Write `body`'s per-facet lit fractions into `target` every frame the window draws, on the GPU, nothing
+        read back: what `target.set_lit` would be given, 1 wholly lit, from the shadows `config.shadows.method`
+        draws, maps or rays, with the Sun a disc as `light.sun_as_point` says. `target` is a `GpuStepper` or a
+        `GpuCraterColumns` of that body's facets, built on `gpu_context()`; a body can feed several. `None` stops
+        them for that body.
+
+        ```python
+        ctx = sim.gpu_context()
+        gpu = GpuStepper(ground, layers, facets, dz, scheme="bdf2", context=ctx)
+        sim.shadows_into(0, gpu)
+        while app.running:
+            ...                                   # pose the bodies, move the Sun
+            app.step()                            # the frame drawn, the shadows written into gpu's
+            gpu.step_sun(sun_pos, au, dt)         # nothing crosses to the host
+        ```
+        """
+        ...
+    def request_thermal_image(self, radiance: object, band: int = ..., distance: float = ...) -> None:
+        """Ask for this frame's thermal image: each pixel the radiance of the facet it sees, through the camera, from
+        the same render as `facet_id`, on the GPU. `radiance` is each facet's of every body as a pixel sees it (a
+        Lambertian facet's `L`, W/m2/sr), one value a facet in the bodies' order, or one `GpuRadiance` a body on
+        `gpu_context()`, `run()` beforehand, its value at `band` used: nothing then crosses to the GPU. Or one
+        `GpuObserved` a body, `run(...)` beforehand: the same with a rough surface's correction and the sunlight
+        the facets reflect in the band. `distance` is the observer's, for an orthographic camera's flux. Read
+        with `thermal_image` after the step. Flat meshes only, as the facet-id pass.
+        """
+        ...
+    def thermal_image(self) -> tuple[numpy.ndarray, float] | None:
+        """`(image, flux)` from the last `request_thermal_image`, or `None`: `image` `(height, width)`, row 0 at the
+        top, each pixel the radiance it sees (0 where nothing is drawn); `flux` the image's at the camera, each
+        pixel's radiance times its solid angle (an orthographic camera's: times its area over `distance**2`). The CPU's
+        twin is `kalast._rs.tpm.radiance.thermal_image`.
+        """
+        ...
     def gpu_timings(self) -> object:
         """Milliseconds each GPU pass took, by name.
 

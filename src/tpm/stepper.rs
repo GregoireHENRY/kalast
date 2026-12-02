@@ -204,6 +204,10 @@ pub enum Surface<'a> {
     Temperature(ArrayView1<'a, Float>),
 }
 
+/// How often the explicit scheme on one material measures each layer's step
+/// against its temperatures again, in steps: as `core`'s ground does.
+const EXPLICIT_MEASURE_EVERY: u32 = 64;
+
 /// The step before, for BDF2.
 struct History {
     t: Vec<Float>,
@@ -226,6 +230,11 @@ pub struct Stepper {
     spare: Vec<Float>,
     /// What the steps so far could not add to each temperature.
     rest: Vec<Float>,
+    /// The explicit scheme on one material: each layer's largest step over
+    /// its coldest temperature, as last measured, and the steps counted
+    /// (`core::conduction_body_kept`).
+    fast: Vec<Float>,
+    explicit_steps: u32,
     p: Vec<Float>,
     s: Vec<Float>,
     y: [Vec<Float>; 3],
@@ -240,6 +249,8 @@ impl Stepper {
             history: None,
             spare: Vec::new(),
             rest: Vec::new(),
+            fast: Vec::new(),
+            explicit_steps: 0,
             p: Vec::new(),
             s: Vec::new(),
             y: [Vec::new(), Vec::new(), Vec::new()],
@@ -252,6 +263,8 @@ impl Stepper {
     pub fn reset(&mut self) {
         self.history = None;
         self.rest.fill(0.0);
+        self.fast.fill(0.0);
+        self.explicit_steps = 0;
     }
 
     /// One step of `dt` (s) of every column of `t`, laid out as
@@ -259,9 +272,15 @@ impl Stepper {
     /// `surface`, the layers by conduction, the base from the heat flow
     /// `bottom` (W/m2) that enters it from below, 0 for none.
     ///
-    /// `Explicit` is `flux_bc`, `heat_conduction` and `bottom_flux`, to the
-    /// bit. An error leaves `t` as it was, except from the explicit scheme
-    /// past its stability, which stops at the first layer past it.
+    /// `Explicit` is `flux_bc`, `heat_conduction` and `bottom_flux`: to the
+    /// bit with a `Ground`, which keeps what its steps cannot add; and with
+    /// one material too wherever a layer's steps are large against its
+    /// temperatures. Where they are a few spacings of a float or less, the
+    /// stepper keeps what those three calls, which remember nothing, lose:
+    /// layers much thinner than the problem asks for then follow their
+    /// solution where they stood still. An error leaves `t` as it was,
+    /// except from the explicit scheme past its stability, which stops at
+    /// the first layer past it.
     pub fn step<'a>(
         &mut self,
         mut t: ArrayViewMut2<'_, Float>,
@@ -315,12 +334,28 @@ impl Stepper {
                 Surface::Flux(q) => core::flux_bc_with(t.view_mut(), *q, thermal, dz, self.newton)?,
                 Surface::Temperature(v) => t.row_mut(0).assign(v),
             }
-            core::heat_conduction(t.view_mut(), thermal, dt, dz)?;
+            match thermal {
+                Thermal::Body(prop) => {
+                    if self.shape != (layers, facets) || self.fast.len() != layers {
+                        self.shape = (layers, facets);
+                        self.history = None;
+                        self.rest.clear();
+                        self.rest.resize(layers * facets, 0.0);
+                        self.fast.clear();
+                        self.fast.resize(layers, 0.0);
+                        self.explicit_steps = 0;
+                    }
+                    let measure = self.explicit_steps % EXPLICIT_MEASURE_EVERY == 0;
+                    self.explicit_steps = self.explicit_steps.wrapping_add(1);
+                    core::conduction_body_kept(t.view_mut(), prop, dt, dz, &mut self.rest, &mut self.fast, measure)?;
+                }
+                Thermal::Ground(_) => core::heat_conduction(t.view_mut(), thermal, dt, dz)?,
+            }
             return core::bottom_flux(t, bottom, thermal, dz);
         }
         // The other schemes: on the temperatures as one slice, a layer
         // after another.
-        if self.shape != (layers, facets) {
+        if self.shape != (layers, facets) || self.rest.len() != layers * facets {
             self.shape = (layers, facets);
             self.history = None;
             self.rest.clear();
@@ -1065,8 +1100,61 @@ mod tests {
         (t, worst)
     }
 
-    /// `Explicit` is `core`'s three calls, to the bit: for one material and
-    /// for a ground with each facet's own, with a heat flow at the base.
+    /// One material takes the laws a ground takes: a `Properties` whose
+    /// conductivity and heat capacity change with temperature is stepped as
+    /// the `Ground` of one material that it is, to the bit, by every scheme.
+    #[test]
+    fn one_material_takes_the_laws_a_ground_takes() {
+        let plain = material(120.0);
+        let mut prop = plain.clone();
+        prop.laws = Laws::MOON;
+        let (layers, facets, dz, q) = (16, 3, 1.5e-3, 0.018);
+        let mut ground = Ground::new(&plain, layers, facets).unwrap();
+        ground.laws = Laws::MOON;
+        // A ground made from the material itself has its laws.
+        assert_eq!(Ground::new(&prop, layers, facets).unwrap().laws, Laws::MOON);
+        let limit = prop.stability_maxdt(dz, 0.4, Some((100.0, 420.0))).unwrap();
+        assert_eq!(limit, ground.stability_maxdt_between(dz, 0.4, 100.0, 420.0).unwrap());
+        let constant = plain.stability_maxdt(dz, 0.4, None).unwrap();
+        assert!((constant / stability_maxdt(plain.diffusivity, dz * dz, 0.4) - 1.0).abs() < 1e-5);
+        assert!(limit < constant, "the laws at their fastest leave a shorter step: {limit} s against {constant} s");
+        let flux = ndarray::array![0.0, 400.0, 1100.0];
+        let start = || {
+            let mut t = columns(layers, facets, 0.0);
+            for ((z, f), v) in t.indexed_iter_mut() {
+                *v = 230.0 + 9.0 * f as Float - 0.8 * z as Float;
+            }
+            t
+        };
+        for scheme in [Scheme::Explicit, Scheme::Rkc { stages: 3 }, Scheme::BackwardEuler, Scheme::CrankNicolson, Scheme::Bdf2] {
+            let dt = match scheme {
+                Scheme::Explicit => limit,
+                Scheme::Rkc { .. } => 2.5 * limit,
+                _ => 10.0 * limit,
+            };
+            let (mut a, mut b, mut c) = (start(), start(), start());
+            let (mut sa, mut sb, mut sc) = (Stepper::new(scheme), Stepper::new(scheme), Stepper::new(scheme));
+            // A ground carries what its explicit steps leave over and a material does not: the ground without.
+            let twin = GroundView { remainder: None, ..ground.view() };
+            for _ in 0..60 {
+                sa.step(a.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, q).unwrap();
+                sb.step(b.view_mut(), Surface::Flux(flux.view()), twin, dt, dz, q).unwrap();
+                sc.step(c.view_mut(), Surface::Flux(flux.view()), &plain, dt, dz, q).unwrap();
+            }
+            assert_eq!(a, b, "{}", scheme.name());
+            let apart = (&a - &c).mapv(Float::abs).fold(0.0, |m: Float, v| m.max(*v));
+            assert!(apart > 0.5, "{}: the laws move the columns by {apart} K only", scheme.name());
+        }
+        // A material whose conductivity has not been computed is not read by its laws: refused, as before.
+        let raw = Properties { conductivity: 0.0, diffusivity: 0.0, ..prop.clone() };
+        let e = Stepper::new(Scheme::CrankNicolson).step(start().view_mut(), Surface::Flux(flux.view()), &raw, 1.0, dz, 0.0).unwrap_err().to_string();
+        assert!(e.contains("compute"), "{e}");
+        assert!(raw.stability_maxdt(dz, 0.5, None).is_err());
+    }
+
+    /// `Explicit` is `core`'s three calls: to the bit for a ground with each
+    /// facet's own, with a heat flow at the base, and within a few spacings
+    /// of a float for one material, whose remainder the stepper keeps.
     #[test]
     fn explicit_is_cores_three_calls() {
         let prop = material(200.0);
@@ -1074,7 +1162,7 @@ mod tests {
         let mut ground = Ground::new(&prop, layers, facets).unwrap();
         ground.emissivity = ndarray::array![0.9, 0.8, 0.95, 0.7];
         ground.conductivity.slice_mut(s![..5, ..]).mapv_inplace(|k| 0.4 * k);
-        ground.laws = Laws { radiative: 1.5, heat_capacity: Some([200.0, 1.5, 0.0, 0.0, 0.0]) };
+        ground.laws = Laws { radiative: 1.5, heat_capacity: Some([200.0, 1.5, 0.0, 0.0, 0.0]), ..Laws::NONE };
         let dt_body = stability_maxdt(prop.diffusivity, dz * dz, 0.4);
         let dt_ground = ground.stability_maxdt_between(dz, 0.4, 100.0, 500.0).unwrap();
         let flux = ndarray::array![0.0, 250.0, 700.0, 1300.0];
@@ -1093,7 +1181,11 @@ mod tests {
             heat_conduction(b.view_mut(), &prop, dt_body, dz).unwrap();
             bottom_flux(b.view_mut(), q, &prop, dz).unwrap();
         }
-        assert_eq!(a, b);
+        // The stepper keeps what a step cannot add where a layer's steps are
+        // a few spacings of its float, which the three calls cannot: the
+        // same within a few spacings, 3e-5 K each in single precision here.
+        let apart = (&a - &b).mapv(Float::abs).fold(0.0, |m: Float, v| m.max(*v));
+        assert!(apart <= 8.0 * 240.0 * Float::EPSILON, "the stepper and the three calls: {apart} K apart");
         assert!(a != start());
 
         let twin = ground.clone();
@@ -1105,6 +1197,71 @@ mod tests {
             bottom_flux(b.view_mut(), q, &twin, dz).unwrap();
         }
         assert_eq!(a, b);
+    }
+
+    /// Layers much thinner than a problem asks for, stepped explicitly at
+    /// their limit: a smooth profile changes each by under a float's spacing
+    /// a step, and without what the steps cannot add being kept it stands
+    /// still (December's own test of the paper, 1000 layers of 0.1 mm, ended
+    /// 2.5 K from its solution after 40 h). The stepper keeps it, for one
+    /// material as for a ground, and the columns follow their solution: a
+    /// quarter wave held at the top over an adiabatic base decays by the
+    /// same factor at every step, exactly.
+    #[test]
+    fn thin_layers_stepped_explicitly_follow_their_solution() {
+        let prop = material(320.0);
+        let (rows, steps, dz) = (1001usize, 60_000usize, 1e-4 as Float);
+        let dt = 0.28 * dz * dz / prop.diffusivity;
+        let fo = (prop.diffusivity * dt / (dz * dz)) as f64;
+        let (top, swing) = (285.0f64, 10.0f64);
+        // The base follows the row above it, so the wave ends half a layer above it.
+        let theta = std::f64::consts::PI / (2 * rows - 3) as f64;
+        let decay = 1.0 - 4.0 * fo * (theta / 2.0).sin().powi(2);
+        let exact = |n: usize, j: usize| top + swing * decay.powi(n as i32) * (theta * j.min(rows - 2) as f64).sin();
+        let start = || {
+            let mut t = columns(rows, 1, 0.0);
+            for ((j, _), v) in t.indexed_iter_mut() {
+                *v = exact(0, j) as Float;
+            }
+            t
+        };
+        let apart = |t: &ndarray::Array2<Float>| (0..rows).map(|j| (t[[j, 0]] as f64 - exact(steps, j)).abs()).fold(0.0f64, f64::max);
+        let held = ndarray::array![top as Float];
+        let moved = exact(0, rows - 2) - exact(steps, rows - 2);
+        assert!(moved > 0.3, "the base cools by {moved} K: enough to tell");
+
+        // One material, and the ground of equal layers that it is.
+        let ground = Ground::new(&prop, rows, 1).unwrap();
+        let (mut a, mut b) = (start(), start());
+        let (mut sa, mut sb) = (Stepper::new(Scheme::Explicit), Stepper::new(Scheme::Explicit));
+        for _ in 0..steps {
+            sa.step(a.view_mut(), Surface::Temperature(held.view()), &prop, dt, dz, 0.0).unwrap();
+            sb.step(b.view_mut(), Surface::Temperature(held.view()), &ground, dt, dz, 0.0).unwrap();
+        }
+        // What each layer changes by in a step, against the spacing of its float.
+        let each = swing * 4.0 * fo * (theta / 2.0).sin().powi(2);
+        let budget = if cfg!(feature = "use_f64") { 1e-9 } else { 2e-3 };
+        assert!(apart(&a) < budget, "one material: {} K from the solution (a step is {each:.1e} K)", apart(&a));
+        assert!(apart(&b) < budget, "a ground: {} K from the solution", apart(&b));
+
+        // The three calls, which keep nothing: in single precision the profile stands still.
+        let mut c = start();
+        for _ in 0..steps {
+            c.row_mut(0).assign(&held);
+            heat_conduction(c.view_mut(), &prop, dt, dz).unwrap();
+            bottom_flux(c.view_mut(), 0.0, &prop, dz).unwrap();
+        }
+        eprintln!(
+            "thin layers: a step is {each:.2e} K, the base cools by {moved:.4} K; from the solution: one material {:.2e} K, a ground {:.2e} K, the three calls {:.2e} K",
+            apart(&a),
+            apart(&b),
+            apart(&c)
+        );
+        if cfg!(feature = "use_f64") {
+            assert!(apart(&c) < 1e-9, "in double precision a step is far above the spacing: {} K", apart(&c));
+        } else {
+            assert!(apart(&c) > 0.5 * moved, "without the remainder the profile stands still: {} K of {moved} K", apart(&c));
+        }
     }
 
     /// Every scheme follows the wave of a surface that swings by 100 K, on
@@ -1334,7 +1491,7 @@ mod tests {
             let dz = depth / (layers - 1) as Float;
             let mut ground = Ground::new(&material(200.0), layers, 2).unwrap();
             ground.conductivity.fill(kc);
-            ground.laws = Laws { radiative: chi, heat_capacity: None };
+            ground.laws = Laws { radiative: chi, ..Laws::NONE };
             let mut t = columns(layers, 2, 200.0);
             let mut stepper = Stepper::new(Scheme::BackwardEuler);
             for _ in 0..400 {
@@ -1421,7 +1578,7 @@ mod tests {
         let (layers, facets, dz) = (16, 3, 2e-3);
         let plain = Ground::new(&prop, layers, facets).unwrap();
         let mut lawful = plain.clone();
-        lawful.laws = Laws { radiative: 0.0, heat_capacity: Some([prop.heat_capacity, 0.0, 0.0, 0.0, 0.0]) };
+        lawful.laws = Laws { heat_capacity: Some([prop.heat_capacity, 0.0, 0.0, 0.0, 0.0]), ..Laws::NONE };
         let limit = plain.stability_maxdt(dz, 0.5).unwrap();
         assert_eq!(lawful.stability_maxdt_between(dz, 0.5, 50.0, 500.0).unwrap(), limit);
         let flux = ndarray::array![100.0, 500.0, 1100.0];

@@ -38,7 +38,7 @@ class Ground:
         """
         ...
     @staticmethod
-    def graded(prop: Properties, facets: int, dz: float, depth: float, ratio: float = ...) -> Ground:
+    def graded(prop: Properties, facets: int, dz: float, depth: float, ratio: float = ..., conductivity: object | None = ..., density: object | None = ...) -> Ground:
         """A column graded with depth, for a day's wave and a year's in one:
         the first three layers `dz` thick, then each `ratio` times the one
         above, down past `depth` (m) -- 36 layers from 8 mm to 20 m at 1.2,
@@ -59,6 +59,25 @@ class Ground:
         conservative scheme on the graded layers exactly. Change them as
         for any `Ground`, but as widths: a value set whole is that of a
         `dz` layer.
+
+        For a material that changes with depth, `conductivity` (W/m/K)
+        and `density` (kg/m3) one a layer, the material's own at each
+        layer's depth (`graded_depths`), in place of `prop`'s: the widths
+        are put into them here.
+        """
+        ...
+    @staticmethod
+    def graded_depths(dz: float, depth: float, ratio: float = ...) -> numpy.ndarray:
+        """The depths (m) of a graded column's layers, top down, the surface
+        at 0: where a material that changes with depth is to be read, for
+        `graded`'s `conductivity` and `density`.
+
+        ```python
+        z = core.Ground.graded_depths(dz, 2.0)
+        rho = 1800.0 - 700.0 * numpy.exp(-z / 0.06)                # the Moon's (Hayne et al. 2017)
+        k = 3.4e-3 - (3.4e-3 - 7.4e-4) * (1800.0 - rho) / 700.0
+        ground = core.Ground.graded(prop, facets, dz, 2.0, conductivity=k, density=rho)
+        ```
         """
         ...
     layers: int
@@ -119,6 +138,15 @@ class Ground:
         ...
     @heat_capacity_polynomial.setter
     def heat_capacity_polynomial(self, value: Sequence[float] | None) -> None: ...
+    albedo_incidence: tuple[float, float] | None
+    """`(a, b)` of an albedo that grows with the Sun's angle of incidence
+    `i`, `A(i) = A0 + a (i / 45 deg)**3 + b (i / 90 deg)**8`, `A0`
+    being `albedo`, the albedo at normal incidence: `(0.06, 0.25)` for
+    the Moon (Hayne et al. 2017, equation A8). `None`, the default,
+    for an albedo that does not change. Read where the sunlight is
+    computed from the Sun's direction: `solar_bc`, `insolation`, and
+    `GpuStepper.step_sun` and `insolate`.
+    """
     def stability_maxdt(self, dz: float, s: float = ..., temperatures: tuple[float, float] | None = ...) -> float:
         """The largest stable time step (s) for layers `dz` (m) apart, over
         every interior node: `dt (k_{i-1/2} + k_{i+1/2}) / (rho c_i dz^2)
@@ -356,6 +384,17 @@ def flux_bc(t: numpy.ndarray, flux: numpy.ndarray, prop: Properties | Ground, dz
     top-layer conductivity (the albedo is not read: `flux` is already what
     is absorbed); `dz` the thickness of a layer (m). A flux that is
     negative or not finite is an error.
+    """
+    ...
+def insolation(dau: float, cosi: numpy.ndarray, prop: Properties | Ground, lit: numpy.ndarray | None = ...) -> numpy.ndarray:
+    """What each facet absorbs of the direct sunlight (W/m2), `S (1 - A(i))
+    max(cos i, 0) lit / dau**2`: `dau` the distance to the Sun (AU),
+    `cosi` each facet's cosine of incidence, `lit` its lit share where
+    something shadows it, and `A(i)` the albedo of `prop` (the body's
+    `Properties`, or a `Ground` for each facet's own) at that incidence,
+    where `albedo_incidence` makes it change. What `solar_bc` balances,
+    for a step that takes a flux: add to it what the surface receives
+    from others, then `flux_bc` or `Stepper.step`.
     """
     ...
 def bottom_flux(t: numpy.ndarray, q: float, prop: Properties | Ground, dz: float) -> None:

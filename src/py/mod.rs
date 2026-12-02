@@ -22,6 +22,7 @@ use crate::{pyadd_c, pyadd_f};
 pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let util = PyModule::new(m.py(), "util")?;
     pyadd_c!(util, crate::util::EPSILON);
+    pyadd_c!(util, crate::util::FLOAT_BITS);
     pyadd_c!(util, crate::util::HOUR);
     pyadd_c!(util, crate::util::DAY);
     pyadd_c!(util, crate::util::PI);
@@ -178,6 +179,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyadd_f!(core, crate::tpm::core::py::columns);
     pyadd_f!(core, crate::tpm::core::py::solar_bc);
     pyadd_f!(core, crate::tpm::core::py::flux_bc);
+    pyadd_f!(core, crate::tpm::core::py::insolation);
     pyadd_f!(core, crate::tpm::core::py::bottom_flux);
     pyadd_f!(core, crate::tpm::core::py::bottom_adiabatic);
     pyadd_f!(core, crate::tpm::core::py::heat_conduction);
@@ -196,8 +198,55 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
         .getattr("modules")?
         .set_item("kalast._rs.tpm.exchange", exchange)?;
 
+    let radiance = PyModule::new(tpm.py(), "radiance")?;
+    radiance.add_class::<crate::tpm::radiance::py::Band>()?;
+    pyadd_f!(radiance, crate::tpm::observe::py::thermal_image);
+    pyadd_f!(radiance, crate::tpm::observe::py::disc_flux);
+    pyadd_f!(radiance, crate::tpm::observe::py::observed);
+    tpm.add_submodule(&radiance)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("kalast._rs.tpm.radiance", radiance)?;
+
+    let nodes = PyModule::new(tpm.py(), "nodes")?;
+    nodes.add_class::<crate::tpm::nodes::py::Explicit>()?;
+    nodes.add_class::<crate::tpm::nodes::py::Implicit>()?;
+    pyadd_f!(nodes, crate::tpm::nodes::py::column);
+    pyadd_f!(nodes, crate::tpm::nodes::py::coefficients);
+    pyadd_f!(nodes, crate::tpm::nodes::py::uniform_coefficients);
+    pyadd_f!(nodes, crate::tpm::nodes::py::max_dt);
+    pyadd_f!(nodes, crate::tpm::nodes::py::surface_newton);
+    pyadd_f!(nodes, crate::tpm::nodes::py::conduction_step);
+    pyadd_f!(nodes, crate::tpm::nodes::py::rkc_coefficients);
+    pyadd_f!(nodes, crate::tpm::nodes::py::rkc_stability_boundary);
+    pyadd_f!(nodes, crate::tpm::nodes::py::rkc_stages_for);
+    pyadd_f!(nodes, crate::tpm::nodes::py::transition_layers);
+    pyadd_f!(nodes, crate::tpm::nodes::py::conductivity_law);
+    pyadd_f!(nodes, crate::tpm::nodes::py::polynomial);
+    pyadd_f!(nodes, crate::tpm::nodes::py::heat1d_step);
+    pyadd_f!(nodes, crate::tpm::nodes::py::newton_law_fn);
+    pyadd_f!(nodes, crate::tpm::nodes::py::newton_law_dfn);
+    tpm.add_submodule(&nodes)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("kalast._rs.tpm.nodes", &nodes)?;
+
+    let heating = PyModule::new(tpm.py(), "heating")?;
+    heating.add_class::<crate::tpm::heating::py::FacetMap>()?;
+    pyadd_f!(heating, crate::tpm::heating::py::dot);
+    pyadd_f!(heating, crate::tpm::heating::py::radiosity);
+    pyadd_f!(heating, crate::tpm::heating::py::absorbed_rows);
+    pyadd_f!(heating, crate::tpm::heating::py::emitted);
+    pyadd_f!(heating, crate::tpm::heating::py::delta_t_estimate);
+    pyadd_f!(heating, crate::tpm::heating::py::synodic_period);
+    tpm.add_submodule(&heating)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("kalast._rs.tpm.heating", heating)?;
+
     let rough = PyModule::new(tpm.py(), "roughness")?;
     rough.add_class::<tpm::roughness::Crater>()?;
+    rough.add_class::<crate::tpm::craters::py::CraterColumns>()?;
     pyadd_f!(rough, tpm::roughness::rms_slope_deg);
     pyadd_f!(rough, tpm::roughness::coverage_for_rms_slope_deg);
     tpm.add_submodule(&rough)?;
@@ -210,7 +259,10 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     gpu.add_class::<tpm::gpu::GpuTpm>()?;
     gpu.add_class::<tpm::gpu::GpuStepper>()?;
     gpu.add_class::<tpm::gpu::GpuExchange>()?;
+    gpu.add_class::<tpm::gpu::GpuCraterColumns>()?;
+    gpu.add_class::<tpm::gpu::GpuCrater>()?;
     gpu.add_class::<tpm::gpu::GpuRadiance>()?;
+    gpu.add_class::<tpm::gpu::GpuObserved>()?;
     tpm.add_submodule(&gpu)?;
     py.import("sys")?
         .getattr("modules")?
@@ -257,6 +309,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     let shadowing = PyModule::new(m.py(), "shadowing")?;
     pyadd_f!(shadowing, crate::shadowing::py::py_lit_fractions);
+    pyadd_f!(shadowing, crate::shadowing::py::py_lit_fractions_disc);
     m.add_submodule(&shadowing)?;
     py.import("sys")?
         .getattr("modules")?

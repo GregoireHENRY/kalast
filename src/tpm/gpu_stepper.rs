@@ -73,6 +73,9 @@ struct Sun {
     n_facets: u32,
     stride: u32,
     facet_stride: u32,
+    /// `Laws::albedo`: the albedo's growth with the angle of incidence.
+    albedo: [f32; 2],
+    _pad: [f32; 2],
 }
 
 /// What a ground gives the shader: three numbers a node, two a facet, its
@@ -113,7 +116,8 @@ impl Uploaded {
                     node_stride: 0,
                     facet_props: vec![(sigma * prop.emissivity) as f32, (1.0 - prop.albedo) as f32],
                     facet_stride: 0,
-                    laws: Laws::default(),
+                    // A material whose conduction follows laws comes as a ground: here only the albedo's.
+                    laws: Laws { albedo: prop.laws.albedo, ..Laws::NONE },
                     euler_limit: super::core::stability_maxdt(prop.diffusivity, dz * dz, 0.5),
                 })
             }
@@ -204,6 +208,8 @@ pub struct GpuStepper {
     facet_stride: u32,
     euler_limit: Float,
     lawful: bool,
+    /// `Laws::albedo`, for the sunlight computed here.
+    albedo_law: [f32; 2],
     /// The step before's length, once BDF2 has taken one.
     before: Option<Float>,
 }
@@ -252,7 +258,7 @@ impl GpuStepper {
         };
         let t = zeros("tpm stepper t", n, wgpu::BufferUsages::COPY_SRC);
         let rest = zeros("tpm stepper rest", n, wgpu::BufferUsages::empty());
-        let flux = zeros("tpm stepper flux", facets as u64, wgpu::BufferUsages::empty());
+        let flux = zeros("tpm stepper flux", facets as u64, wgpu::BufferUsages::COPY_SRC);
         let work = [
             zeros("tpm stepper work a", n, wgpu::BufferUsages::empty()),
             zeros("tpm stepper work b", n, wgpu::BufferUsages::empty()),
@@ -426,6 +432,7 @@ impl GpuStepper {
             facet_stride: up.facet_stride,
             euler_limit: up.euler_limit,
             lawful: !up.laws.is_constant(),
+            albedo_law: up.laws.albedo.map(|v| v as f32),
             before: None,
             ctx,
         })
@@ -520,6 +527,7 @@ impl GpuStepper {
         self.facet_stride = up.facet_stride;
         self.euler_limit = up.euler_limit;
         self.lawful = !up.laws.is_constant();
+        self.albedo_law = up.laws.albedo.map(|v| v as f32);
         Ok(())
     }
 
@@ -620,7 +628,9 @@ impl GpuStepper {
 
     /// One step of `dt` (s) with the sunlight each facet absorbs computed
     /// on the GPU: `S (1 - A) cos(i) lit / r^2`, from the Sun's position in
-    /// the body's own frame (m). Nothing a facet crosses to the GPU.
+    /// the body's own frame (m), `A` at the facet's incidence where the
+    /// ground's laws make it change with it (`Laws::albedo`). Nothing a
+    /// facet crosses to the GPU.
     pub fn step_sun(&mut self, sun_pos: [f32; 3], au: f32, dt: Float) -> Result<()> {
         if !self.have_geometry {
             bail!("step_sun needs the facets' positions and normals: set_geometry first");
@@ -636,6 +646,8 @@ impl GpuStepper {
                 n_facets: self.facets as u32,
                 stride: self.stride,
                 facet_stride: self.facet_stride,
+                albedo: self.albedo_law,
+                _pad: [0.0; 2],
             }),
         );
         self.advance(dt, false, true)
@@ -744,6 +756,73 @@ impl GpuStepper {
     pub fn newton(&self) -> Newton {
         self.newton
     }
+
+    /// The device and queue it steps on.
+    pub fn context(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+
+    /// The temperatures as the GPU holds them, `t[f * layers + i]`: for a pass on the same context that reads
+    /// them where they are.
+    pub(crate) fn temperatures_buffer(&self) -> &wgpu::Buffer {
+        &self.t
+    }
+
+    /// `[a, b]` of the albedo's growth with the angle of incidence, as the sunlight computed here takes it
+    /// (`Laws::albedo`): zeros for an albedo that does not change.
+    pub fn albedo_law(&self) -> [f32; 2] {
+        self.albedo_law
+    }
+
+    /// The lit fraction of each facet, `set_lit`'s: for a pass on the same context that writes it (the
+    /// renderer's shadows, `sim.shadows_into`).
+    pub(crate) fn lit_buffer(&self) -> &wgpu::Buffer {
+        &self.lit
+    }
+
+    /// What each column absorbs, one a column: for a pass on the same context that writes it, before
+    /// `step_written`.
+    pub(crate) fn flux_buffer(&self) -> &wgpu::Buffer {
+        &self.flux
+    }
+
+    /// One step of `dt` (s) from the fluxes already on the GPU: those `insolate` wrote, with what
+    /// `GpuExchange::exchange` added, or another pass of the same context. Nothing crosses to the GPU.
+    pub fn step_flux(&mut self, dt: Float) -> Result<()> {
+        self.ready(dt)?;
+        self.advance(dt, false, false)
+    }
+
+    /// The sunlight each facet absorbs, `S (1 - A) cos(i) lit / r^2`, written where a step reads it, without
+    /// the step: for `GpuExchange::exchange` to add to before `step_flux`. `step_sun`'s first half.
+    pub fn insolate(&mut self, sun_pos: [f32; 3], au: f32) -> Result<()> {
+        if !self.have_geometry {
+            bail!("insolate needs the facets' positions and normals: set_geometry first");
+        }
+        self.ctx.queue.write_buffer(
+            &self.sun,
+            0,
+            bytemuck::bytes_of(&Sun {
+                pos: sun_pos,
+                constant: crate::util::SOLAR_CONSTANT as f32,
+                au,
+                n_facets: self.facets as u32,
+                stride: self.stride,
+                facet_stride: self.facet_stride,
+                albedo: self.albedo_law,
+                _pad: [0.0; 2],
+            }),
+        );
+        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm stepper sunlight") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm stepper sunlight"), timestamp_writes: None });
+            pass.set_pipeline(&self.insolation);
+            pass.set_bind_group(0, Some(&self.sun_bind), &[]);
+            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+        }
+        self.ctx.queue.submit([encoder.finish()]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -830,7 +909,7 @@ mod tests {
             let sun = (2.0 * PI * k as Float / steps as Float).cos().max(0.0);
             let flux = peak.mapv(|p| p * sun);
             on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), thermal, dt, dz, bottom).unwrap();
-            on_gpu.step(flux.as_slice().unwrap(), dt).unwrap();
+            on_gpu.step(&flux.iter().map(|&v| v as f32).collect::<Vec<_>>(), dt).unwrap();
             if (k + 1) % (steps / 10) == 0 {
                 worst = worst.max(apart(&cpu, &on_gpu.download()));
             }
@@ -920,12 +999,13 @@ mod tests {
                 let top = Array1::from_shape_fn(facets, |f| 250.0 + 50.0 * (0.03 * k as Float + f as Float).sin());
                 on_cpu.step(cpu.view_mut(), Surface::Temperature(top.view()), &prop, dt, dz, 0.3).unwrap();
                 on_gpu.set_bottom_flux(0.3).unwrap();
-                on_gpu.step_surface(top.as_slice().unwrap(), dt).unwrap();
+                on_gpu.step_surface(&top.iter().map(|&v| v as f32).collect::<Vec<_>>(), dt).unwrap();
             }
             let e = apart(&cpu, &on_gpu.download());
             measured(&format!("a surface given, {}: within {e:.5} K", scheme.name()));
             assert!(e < 5e-3, "{}: {e} K", scheme.name());
-            assert_eq!(on_gpu.surface(), cpu.row(0).to_vec());
+            // The surface given is the surface held: the same once both are single precision.
+            assert_eq!(on_gpu.surface().iter().map(|v| *v as f32).collect::<Vec<_>>(), cpu.row(0).iter().map(|v| *v as f32).collect::<Vec<_>>());
         }
     }
 
@@ -954,7 +1034,7 @@ mod tests {
             for k in 0..6400 {
                 let top = [wave(0.0, (k + 1) as Float * dt)];
                 on_cpu.step(cpu.view_mut(), Surface::Temperature(ndarray::arr1(&top).view()), &prop, dt, dz, 0.0).unwrap();
-                on_gpu.step_surface(&top, dt).unwrap();
+                on_gpu.step_surface(&top.map(|v| v as f32), dt).unwrap();
             }
             let gpu = on_gpu.download();
             let e = apart(&cpu, &gpu);
@@ -1000,6 +1080,88 @@ mod tests {
         measured(&format!("the sunlight computed on the GPU: within {e:.5} K of the CPU given the same flux; surfaces at {:.1?} K", cpu.row(0).to_vec()));
         assert!(e < 5e-3, "{e} K");
         assert!(cpu[[0, 0]] > cpu[[0, 1]] && cpu[[0, 2]] < 200.0 && cpu[[0, 3]] < cpu[[0, 0]]);
+    }
+
+    /// One material whose conductivity and heat capacity change with
+    /// temperature is stepped as the ground it is, and the albedo's law is
+    /// in the sunlight computed on the GPU: both the CPU's.
+    #[test]
+    fn one_material_with_laws_and_the_albedos_law_are_the_cpus() {
+        let Some(ctx) = device() else { return };
+        let mut prop = material(120.0);
+        prop.laws = Laws::MOON;
+        let (layers, facets, dz) = (20, 4, 1.5e-3);
+        let limit = prop.stability_maxdt(dz, 0.5, Some((100.0, 420.0))).unwrap();
+        let peak = ndarray::array![100.0, 400.0, 800.0, 1200.0];
+        for scheme in SCHEMES {
+            let (e, cpu) = side_by_side(&ctx, scheme, &prop, &tilted(layers, facets), dz, step_of(scheme, limit), 400, 0.018, &peak);
+            measured(&format!("one material with the Moon's laws, {}: the GPU within {e:.5} K of the CPU (the surface reached {:.1} K)", scheme.name(), cpu.row(0).iter().copied().fold(0.0, Float::max)));
+            assert!(e < 2e-2, "{}: {e} K between the GPU and the CPU", scheme.name());
+        }
+
+        // The albedo's law, for one material: four facets from facing the Sun to nearly edge on.
+        let mut prop = material(200.0);
+        prop.albedo = 0.12;
+        prop.laws.albedo = Laws::MOON_ALBEDO;
+        let au = crate::util::AU as f32;
+        let dau: Float = 1.0;
+        let tilts: [Float; 4] = [0.0, 0.6, 1.2, 1.5];
+        let normals: Vec<f32> = tilts.iter().flat_map(|t| [t.cos() as f32, t.sin() as f32, 0.0]).collect();
+        let cosi = Array1::from_shape_fn(4, |f| tilts[f].cos());
+        let flux = super::super::core::insolation(dau, cosi.view(), None, &prop).unwrap();
+        let unlawful = Array1::from_shape_fn(4, |f| radiation_sun(dau, cosi[f], prop.albedo));
+        assert!(flux[0] == unlawful[0] && flux[3] < 0.5 * unlawful[3], "{flux:?} against {unlawful:?}");
+        let dt = 8.0 * stability_maxdt(prop.diffusivity, dz * dz, 0.5);
+        let mut cpu = columns(layers, 4, 250.0);
+        let mut on_cpu = Stepper::new(Scheme::CrankNicolson);
+        let mut on_gpu = GpuStepper::new(ctx.clone(), layers, 4, dz, &prop, Scheme::CrankNicolson, Newton::default()).unwrap();
+        assert_eq!(on_gpu.albedo_law(), [0.06, 0.25]);
+        on_gpu.set_geometry(&[0.0; 12], &normals).unwrap();
+        on_gpu.upload(cpu.view()).unwrap();
+        for _ in 0..100 {
+            on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, 0.0).unwrap();
+            on_gpu.step_sun([dau as f32 * au, 0.0, 0.0], au, dt).unwrap();
+        }
+        let e = apart(&cpu, &on_gpu.download());
+        measured(&format!("the albedo's law in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
+        assert!(e < 5e-3, "{e} K");
+    }
+
+    /// Changes under what a float holds add up on the GPU as on the CPU.
+    ///
+    /// Thick layers held at 270 K at the surface, a small heat flow at the
+    /// base, steps a fiftieth of the explicit limit: each step moves a layer
+    /// by a few hundredths of a float's spacing there (3e-5 K). Kept by the
+    /// compensated sum, they add up to millikelvins; without it nothing
+    /// moves. On Metal the shader's sum was compiled away (fast math), and
+    /// the deep layers of a graded column stood still or moved by whole
+    /// spacings: 2 K at the base of the Moon's column after 300 lunar days.
+    #[test]
+    fn changes_under_a_floats_spacing_add_up_on_the_gpu() {
+        let Some(ctx) = device() else { return };
+        let prop = material(60.0);
+        let (layers, facets, dz, q) = (24, 2, 0.05, 5e-5);
+        let dt = 0.02 * stability_maxdt(prop.diffusivity, dz * dz, 0.5);
+        let top = [270.0f32; 2];
+        for scheme in [Scheme::Rkc { stages: 2 }, Scheme::BackwardEuler, Scheme::CrankNicolson, Scheme::Bdf2] {
+            let mut cpu = columns(layers, facets, 270.0);
+            let mut on_cpu = Stepper::new(scheme);
+            let mut on_gpu = GpuStepper::new(ctx.clone(), layers, facets, dz, &prop, scheme, Newton::default()).unwrap();
+            on_gpu.set_bottom_flux(q).unwrap();
+            on_gpu.upload(cpu.view()).unwrap();
+            let surface = Array1::from_elem(facets, 270.0 as Float);
+            for _ in 0..6000 {
+                on_cpu.step(cpu.view_mut(), Surface::Temperature(surface.view()), &prop, dt, dz, q).unwrap();
+                on_gpu.step_surface(&top, dt).unwrap();
+            }
+            let gpu = on_gpu.download();
+            // Three layers above the base: millikelvins gained, the same on both.
+            let (want, got) = (cpu[[layers - 4, 0]] - 270.0, gpu[[layers - 4, 0]] - 270.0);
+            measured(&format!("{}: a layer near the base gained {:.3} mK on the CPU and {:.3} mK on the GPU in 6000 steps", scheme.name(), 1e3 * want, 1e3 * got));
+            assert!(want > 1e-3, "{}: the CPU's layer gained {want} K", scheme.name());
+            assert!((got / want - 1.0).abs() < 0.05, "{}: {got} K on the GPU for {want} K on the CPU", scheme.name());
+            assert!(apart(&cpu, &gpu) < 2e-4, "{}: {} K apart", scheme.name(), apart(&cpu, &gpu));
+        }
     }
 
     /// What the GPU cannot refuse is refused before it is sent.

@@ -183,6 +183,17 @@ you have any question or want any feature added.
       [kalast.greghy.com](https://kalast.greghy.com/#examples/didymos/tpm.rs).
     - DART's shape models, Didymos v003 and Dimorphos v004, at 10,000 facets
       each, in `res/`.
+- [moon/equator.py](moon/equator.py):
+    - The Moon through a lunar day at three latitudes, with the regolith of
+      Hayne et al. (2017) and nothing fitted, beside what Diviner measured at
+      the equator: 385 K at noon, 101 K at midnight, 95 K before dawn.
+    - No window: one column of layers a latitude, printed once it has settled.
+    - A ground denser and more conductive with depth
+      (`core.Ground.graded(..., conductivity=, density=)`), a conductivity and
+      a heat capacity that change with temperature, an albedo that grows with
+      the Sun's angle of incidence (`albedo_incidence`), and a heat flow at
+      the base of the columns (`bottom_flux`).
+    - `python examples/moon/equator.py gpu` steps the same columns on the GPU.
 - [two_spheres/main.py](two_spheres/main.py):
     - Showcase with two bodies and mutual shadows.
     - The second body is loaded with a custom 4D model matrix to change its

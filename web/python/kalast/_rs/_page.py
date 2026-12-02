@@ -99,8 +99,9 @@ def _floats(a, dtype=numpy.float64):
 
 def _enc(v):
     """A value for the page: Python's scalars as JavaScript's, an object as
-    its index, a list of objects as their indices, numbers as a typed array."""
-    if v is None or isinstance(v, (bool, int, float, str)):
+    its index, a list of objects as their indices, numbers as a typed array;
+    what is JavaScript's already, as it is."""
+    if v is None or isinstance(v, (bool, int, float, str, JsProxy)):
         return v
     if isinstance(v, numpy.generic):
         return v.item()
@@ -460,35 +461,124 @@ def _tick(f):
 # --- the TPM ------------------------------------------------------------------
 
 
+def _single(value, name="value") -> float:
+    """A number as the engine keeps it, in single precision."""
+    if isinstance(value, (str, bytes)):
+        raise TypeError(f"argument '{name}': must be real number, not {type(value).__name__}")
+    try:
+        return float(numpy.float32(float(value)))
+    except (TypeError, ValueError):
+        raise TypeError(f"argument '{name}': must be real number, not {type(value).__name__}") from None
+
+
 class Properties:
-    """A body's thermal properties, as the desktop's `Properties`."""
+    """A body's thermal properties, as the desktop's `Properties`: its seven
+    numbers, kept in single precision as the engine keeps them, and the laws
+    its material follows (`radiative_conductivity`, `heat_capacity_polynomial`,
+    `albedo_incidence`), which the engine checks as they are set."""
 
     _FIELDS = ("albedo", "emissivity", "density", "heat_capacity", "thermal_inertia", "conductivity", "diffusivity")
+    # The seven by name, as the class says them (`dir`, the python tab's completion); each object has its own.
+    albedo = emissivity = density = heat_capacity = thermal_inertia = conductivity = diffusivity = 0.0
 
     def __init__(self, albedo=0.0, emissivity=1.0, density=0.0, heat_capacity=0.0, thermal_inertia=0.0,
                  conductivity=0.0, diffusivity=0.0):
-        self.albedo = float(albedo)
-        self.emissivity = float(emissivity)
-        self.density = float(density)
-        self.heat_capacity = float(heat_capacity)
-        self.thermal_inertia = float(thermal_inertia)
-        self.conductivity = float(conductivity)
-        self.diffusivity = float(diffusivity)
+        object.__setattr__(self, "_laws", (0.0, None, None))
+        self.albedo = albedo
+        self.emissivity = emissivity
+        self.density = density
+        self.heat_capacity = heat_capacity
+        self.thermal_inertia = thermal_inertia
+        self.conductivity = conductivity
+        self.diffusivity = diffusivity
+
+    def __setattr__(self, name, value):
+        if name in self._FIELDS:
+            value = _single(value, name)
+        object.__setattr__(self, name, value)
+
+    def _numbers(self):
+        """What the engine is sent: the seven, and the laws after them where there are some."""
+        seven = [float(getattr(self, k)) for k in self._FIELDS]
+        radiative, polynomial, incidence = self._laws
+        if radiative == 0.0 and polynomial is None and incidence is None:
+            return seven
+        return (seven + [radiative, 0.0 if polynomial is None else 5.0] + list(polynomial or [0.0] * 5)
+                + list(incidence or (0.0, 0.0)))
 
     def _seven(self):
-        return to_js([float(getattr(self, k)) for k in self._FIELDS])
+        return to_js(self._numbers())
 
     def _take(self, values):
         for k, v in zip(self._FIELDS, values):
-            setattr(self, k, float(v))
+            object.__setattr__(self, k, float(v))
         return self
 
+    def _set_laws(self, radiative, polynomial, incidence):
+        r, p, a = _fn("props_laws", radiative, polynomial, incidence)
+        object.__setattr__(self, "_laws", (float(r), None if p is None else [float(x) for x in p],
+                                          None if a is None else tuple(float(x) for x in a)))
+
+    @property
+    def radiative_conductivity(self):
+        """`chi` in `k(T) = k (1 + chi (T / 350)**3)`; 0 for a conductivity that does not change."""
+        return self._laws[0]
+
+    @radiative_conductivity.setter
+    def radiative_conductivity(self, chi):
+        self._set_laws(_single(chi, "chi"), self._laws[1], self._laws[2])
+
+    @property
+    def heat_capacity_polynomial(self):
+        """`c(T) = a[0] + a[1] T + ... + a[4] T**4`, in place of `heat_capacity`; `None` for none."""
+        return None if self._laws[1] is None else list(self._laws[1])
+
+    @heat_capacity_polynomial.setter
+    def heat_capacity_polynomial(self, v):
+        if v is not None:
+            if isinstance(v, (str, bytes)):
+                raise TypeError("argument 'v': Can't extract `str` to `Vec`")
+            v = [_single(x, "v") for x in v]
+        self._set_laws(self._laws[0], v, self._laws[2])
+
+    @property
+    def albedo_incidence(self):
+        """`(a, b)` of `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`; `None` for none."""
+        return self._laws[2]
+
+    @albedo_incidence.setter
+    def albedo_incidence(self, v):
+        if v is not None:
+            if not isinstance(v, tuple):
+                raise TypeError(f"argument 'v': '{type(v).__name__}' object cannot be converted to 'PyTuple'")
+            if len(v) != 2:
+                raise ValueError(f"expected tuple of length 2, but got tuple of length {len(v)}")
+            v = [_single(x, "v") for x in v]
+        self._set_laws(self._laws[0], self._laws[1], v)
+
+    def stability_maxdt(self, dz, s=0.5, temperatures=None):
+        """The largest stable time step (s) for layers `dz` (m) apart; with
+        laws, over the `temperatures` the material will meet, `(lowest, highest)`."""
+        between = None if temperatures is None else [float(temperatures[0]), float(temperatures[1])]
+        return float(_fn("props_stability_maxdt", self._numbers(), float(dz), float(s), between))
+
+    def _compute(self, what) -> None:
+        self._take(_fn("props_compute", what, self._numbers()))
+
+    def compute_thermal_inertia(self) -> None:
+        self._compute("thermal_inertia")
+
+    def compute_conductivity(self) -> None:
+        self._compute("conductivity")
+
+    def compute_diffusivity(self) -> None:
+        self._compute("diffusivity")
+
     def compute_conductivity_diffusivity(self) -> None:
-        self._take(_call(_b.py_fn, "compute_conductivity_diffusivity", to_js([self._seven()])).to_py())
+        self._compute("conductivity_diffusivity")
 
     def __repr__(self) -> str:
-        fields = ", ".join(f"{k}={getattr(self, k)}" for k in self._FIELDS)
-        return f"Properties({fields})"
+        return _fn("props_repr", self._numbers())
 
 
 def _preset(name: str) -> Properties:
@@ -497,6 +587,112 @@ def _preset(name: str) -> Properties:
 
 def _fn(name, *args):
     return _dec(_call(_b.py_fn, name, to_js([_enc(a) for a in args])))
+
+
+class _Kept(_Obj):
+    """A handle on an object the engine keeps for a script -- a `Stepper`,
+    view factors, a band, craters: dropped there when it is dropped here.
+    Its attributes are its class's own, not asked of the page by their name
+    as `_Obj`'s are."""
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+
+    def __del__(self):
+        _drop(self)
+
+    def _get(self, name):
+        return _fn(f"{type(self)._kind}.get", object.__getattribute__(self, "_i"), name)
+
+    def __repr__(self) -> str:
+        # Python's own, as for the desktop's classes that say nothing of themselves.
+        return object.__repr__(self)
+
+
+def _drop(handle) -> None:
+    """Tell the engine that Python no longer holds one of its objects."""
+    try:
+        _b.py_fn("drop", to_js([type(handle)._kind, object.__getattribute__(handle, "_i")]))
+    except BaseException:  # never made, or the page is closing
+        pass
+
+
+def _per_facet(v, name):
+    """One value per facet, as the desktop takes them: a 1-D array of either
+    float width or a list of numbers, in double precision for the page."""
+    try:
+        a = numpy.asarray(v, dtype=numpy.float64)
+    except (TypeError, ValueError):
+        a = None
+    if a is None or a.ndim != 1:
+        raise TypeError(f"{name} must be one number per facet: a 1-D array or a list")
+    return a
+
+
+def _strict(v, dtype, ndim, name):
+    """An array the desktop's binding takes as it is: of that type and with
+    that many axes, or a TypeError as pyo3 raises one."""
+    if not (isinstance(v, numpy.ndarray) and v.dtype == dtype and v.ndim == ndim):
+        raise TypeError(f"argument '{name}': '{type(v).__name__}' object is not an instance of 'ndarray'")
+    return numpy.ascontiguousarray(v)
+
+
+def _rows3(v, name):
+    """`(n, 3)` numbers: an array of either float width or a list of triples."""
+    try:
+        a = numpy.asarray(v, dtype=numpy.float64)
+    except (TypeError, ValueError):
+        a = None
+    if a is None or a.ndim != 2 or a.shape[1] != 3:
+        raise TypeError(f"{name} must be (n, 3) numbers: an array or a list of triples")
+    return a
+
+
+def _like(v, name):
+    """Numbers one after the other, of either float type or a list of them,
+    where the desktop's binding takes any (in double precision): what is not
+    numbers is numpy's to refuse, what is not one row of them a TypeError in
+    the desktop's words."""
+    a = numpy.asarray(v, dtype=numpy.float64)
+    if a.ndim != 1:
+        raise TypeError(f"argument '{name}': 'ndarray' object is not an instance of 'ndarray'")
+    return a
+
+
+def _three(v, name, message=None):
+    """Three numbers, a position or a direction, refused as the desktop
+    refuses them, or with `message` where its binding has its own words."""
+    try:
+        count = len(v)
+    except TypeError:
+        raise TypeError(message or f"argument '{name}': '{type(v).__name__}' object cannot be converted to 'Sequence'") from None
+    if count != 3:
+        if message:
+            raise TypeError(message)
+        raise ValueError(f"expected a sequence of length 3 (got {count})")
+    out = []
+    for x in v:
+        if isinstance(x, (str, bytes)) or not isinstance(x, (int, float, numpy.number)):
+            raise TypeError(message or f"argument '{name}': must be real number, not {type(x).__name__}")
+        out.append(float(x))
+    return numpy.array(out, dtype=numpy.float64)
+
+
+def _token(t) -> int:
+    """A script's array by the address of its values, which is what the
+    desktop's engine takes for its identity: for what a `Ground` keeps for
+    each array it steps."""
+    return int(t.__array_interface__["data"][0])
+
+
+def _f32(a):
+    """An array for the page in single precision, flat: not widened on its way."""
+    return to_js(numpy.ascontiguousarray(a, dtype=numpy.float32).ravel())
 
 
 def _temperatures(t, name="t"):

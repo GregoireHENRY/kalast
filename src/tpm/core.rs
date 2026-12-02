@@ -314,8 +314,25 @@ pub enum Thermal<'a> {
 }
 
 impl<'a> From<&'a Properties> for Thermal<'a> {
+    /// One material: as it is, or, where its `laws` change it with
+    /// temperature, as the ground of one material that it then is, read by
+    /// its conductivity, its density and its heat capacity.
     fn from(p: &'a Properties) -> Self {
-        Self::Body(p)
+        if p.laws.is_constant() || !(p.conductivity > 0.0) {
+            Self::Body(p)
+        } else {
+            Self::Ground(GroundView::of(p))
+        }
+    }
+}
+
+impl Thermal<'_> {
+    /// The laws its properties follow.
+    pub fn laws(&self) -> Laws {
+        match self {
+            Self::Body(p) => p.laws,
+            Self::Ground(g) => g.laws,
+        }
     }
 }
 
@@ -352,6 +369,20 @@ impl<'a> From<GroundView<'a>> for Thermal<'a> {
 /// Each step reads both at the temperatures of the step before. Within a
 /// step the conductivity at a boundary between two layers is the harmonic
 /// mean of the two layers', each at its own temperature.
+///
+/// The albedo of a regolith grows with the Sun's angle of incidence `i`
+/// (Keihm 1984; Vasavada et al. 2012; Hayne et al. 2017, equation A8):
+///
+/// ```text
+/// A(i) = A0 + a (i / 45 deg)^3 + b (i / 90 deg)^8
+/// ```
+///
+/// with `A0` the albedo at normal incidence, the ground's `albedo`, and
+/// `[a, b]` the `albedo` here: 0.06 and 0.25 for the Moon. It is read where
+/// the direct sunlight is computed from the Sun's direction: `solar_bc`,
+/// `insolation`, and `step_sun` and `insolate` on the GPU. What facets send
+/// to one another (`exchange`) and the craters of a rough surface take the
+/// albedo at normal incidence.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Laws {
     /// `chi`: the radiative share of the conduction at 350 K. 0 for none.
@@ -359,6 +390,9 @@ pub struct Laws {
     /// The coefficients of `c(T)`, from the constant up. `None` for the
     /// ground's own `heat_capacity`.
     pub heat_capacity: Option<[Float; 5]>,
+    /// `[a, b]` of the albedo's growth with the angle of incidence. `[0,
+    /// 0]` for an albedo that does not change.
+    pub albedo: [Float; 2],
 }
 
 impl Laws {
@@ -367,14 +401,72 @@ impl Laws {
     pub const MOON: Laws = Laws {
         radiative: 2.7,
         heat_capacity: Some([-3.6125, 2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9]),
+        albedo: [0.0, 0.0],
     };
+
+    /// Nothing changes: the default.
+    pub const NONE: Laws = Laws { radiative: 0.0, heat_capacity: None, albedo: [0.0, 0.0] };
+
+    /// `[a, b]` of the Moon's albedo with the angle of incidence (Hayne et
+    /// al. 2017, table A1), for `albedo`: not in `MOON`, which is the
+    /// regolith's conduction alone.
+    pub const MOON_ALBEDO: [Float; 2] = [0.06, 0.25];
 
     /// The temperature (K) at which `radiative` is the radiative share.
     pub const REFERENCE: Float = 350.0;
 
-    /// Whether nothing changes with temperature.
+    /// Whether nothing changes with temperature: the conductivity and the
+    /// heat capacity, which is what a conduction step asks. The albedo's law
+    /// is not one of temperature.
     pub fn is_constant(&self) -> bool {
         self.radiative == 0.0 && self.heat_capacity.is_none()
+    }
+
+    /// The albedo at the cosine of incidence `cosi`, from the albedo at
+    /// normal incidence `a0`: `a0` itself without a law, to the bit.
+    #[inline(always)]
+    pub fn albedo_at(&self, a0: Float, cosi: Float) -> Float {
+        if self.albedo == [0.0, 0.0] {
+            return a0;
+        }
+        let i = cosi.clamp(0.0, 1.0).acos();
+        let (x, y) = (i / crate::consts::FRAC_PI_4, i / crate::consts::FRAC_PI_2);
+        let y4 = (y * y) * (y * y);
+        (a0 + self.albedo[0] * x * x * x + self.albedo[1] * y4 * y4).min(1.0)
+    }
+
+    /// `radiative` from a script: finite and not negative.
+    pub fn set_radiative(&mut self, chi: Float) -> Result<()> {
+        if !(chi >= 0.0 && chi.is_finite()) {
+            bail!("radiative_conductivity is {chi}: it must be finite and not negative");
+        }
+        self.radiative = chi;
+        Ok(())
+    }
+
+    /// `heat_capacity` from a script: up to five finite coefficients, from
+    /// the constant up, or none.
+    pub fn set_heat_capacity(&mut self, a: Option<&[Float]>) -> Result<()> {
+        self.heat_capacity = match a {
+            None => None,
+            Some(a) if (1..=5).contains(&a.len()) && a.iter().all(|x| x.is_finite()) => {
+                let mut full = [0.0; 5];
+                full[..a.len()].copy_from_slice(a);
+                Some(full)
+            }
+            Some(a) => bail!("heat_capacity_polynomial takes 1 to 5 finite coefficients, from the constant up: got {}", a.len()),
+        };
+        Ok(())
+    }
+
+    /// `albedo` from a script: `[a, b]`, finite and not negative, or none.
+    pub fn set_albedo(&mut self, ab: Option<[Float; 2]>) -> Result<()> {
+        let ab = ab.unwrap_or([0.0, 0.0]);
+        if !ab.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            bail!("albedo_incidence is {ab:?}: two numbers, finite and not negative, or None");
+        }
+        self.albedo = ab;
+        Ok(())
     }
 
     /// `k(T) / k_c`.
@@ -450,7 +542,11 @@ pub(super) fn newton_balance(mut x: Float, f: Float, se: Float, kq: Float, laws:
         let dr = -4.0 * set3 + kq * (laws.conductivity_slope(x) * lin + phi * a);
         let delta = -r / dr;
         x += delta;
-        if delta.abs() < newton.threshold || (newton.iterations <= 1 && x.is_finite()) {
+        // Under the threshold, or under the spacing of the temperature's own
+        // float: a threshold below it (1e-5 K near 393 K in single precision,
+        // where a temperature is known to 3e-5 K) could never be met, and
+        // the iterations ran out between two neighbouring floats.
+        if delta.abs() < newton.threshold || delta.abs() <= Float::EPSILON * x.abs() || (newton.iterations <= 1 && x.is_finite()) {
             return Ok(x);
         }
     }
@@ -519,6 +615,9 @@ struct Carried {
     key: usize,
     values: Array2<Float>,
     least: Vec<Float>,
+    /// Each layer's largest step over its coldest temperature, as last
+    /// measured: under `CARRY_UNDER` the layer carries, whatever its share.
+    fast: Vec<Float>,
     steps: u32,
 }
 
@@ -536,7 +635,7 @@ impl Remainder {
                     self.slots.remove(0);
                 }
                 // Every layer carries until its own step is known.
-                Carried { key, values: Array2::zeros(dim), least: vec![0.0; dim.0], steps: 0 }
+                Carried { key, values: Array2::zeros(dim), least: vec![0.0; dim.0], fast: vec![0.0; dim.0], steps: 0 }
             }
         };
         self.slots.push(carried);
@@ -552,6 +651,16 @@ impl Remainder {
 /// only differences under 3e-4 K, and the remainder is not read.
 const CARRY_BELOW: Float = 1.0 / 16.0;
 
+/// A layer whose largest step is under this share of its temperatures
+/// carries its remainder too, whatever its share of the differences: there
+/// a step is a few spacings of its float, or under one. Layers much thinner
+/// than the problem asks for are so, equal ones stepped at their limit
+/// among them: a smooth profile far from settled crosses each in steps of a
+/// millionth of a kelvin, every one of them rounded away, and it stood
+/// still (a slab of 1000 layers of 0.1 mm was 2.5 K from its solution after
+/// 40 h). 128 spacings: above, a step loses under a hundredth of itself.
+const CARRY_UNDER: Float = 128.0 * Float::EPSILON;
+
 /// How often each layer's smallest step is measured again, in steps: a
 /// conductivity or a `dt` changed between them is followed within as many.
 /// Measured at every step, the extra comparison a node cost a tenth of the
@@ -560,7 +669,7 @@ const MEASURE_EVERY: u32 = 64;
 
 /// `step_layer` for one choice of carrying and measuring.
 type LayerStep =
-    fn(&mut [Float], &[Float], &mut [Float], &mut [Float], (&[Float], &[Float], &[Float], &[Float]), &mut [Float], Float) -> (Float, Float, Float);
+    fn(&mut [Float], &[Float], &mut [Float], &mut [Float], (&[Float], &[Float], &[Float], &[Float]), &mut [Float], Float) -> (Float, Float, Float, Float);
 
 impl Ground {
     /// Every facet and layer as `prop` has them, in full arrays to be changed
@@ -580,7 +689,7 @@ impl Ground {
             conductivity: Array2::from_elem((layers, facets), prop.conductivity),
             density: Array2::from_elem((layers, facets), prop.density),
             heat_capacity: Array2::from_elem((layers, facets), prop.heat_capacity),
-            laws: Laws::default(),
+            laws: prop.laws,
             layers,
             facets,
             remainder: RefCell::default(),
@@ -608,6 +717,12 @@ impl Ground {
     /// Its stable step is the thinnest layers', `stability_maxdt(dz)`.
     /// Returns it with the widths (m), top down.
     pub fn graded(prop: &Properties, facets: usize, dz: Float, depth: Float, ratio: Float) -> Result<(Self, Vec<Float>)> {
+        Self::graded_with(prop, facets, dz, depth, ratio, None, None)
+    }
+
+    /// The widths (m) of a graded column's layers, top down: three of `dz`,
+    /// then each `ratio` times the one above, down past `depth`.
+    pub fn graded_widths(dz: Float, depth: Float, ratio: Float) -> Result<Vec<Float>> {
         if !(dz > 0.0 && ratio >= 1.0 && depth >= 3.0 * dz && depth.is_finite()) {
             bail!(
                 "a graded column wants dz > 0, ratio >= 1 and depth >= 3 dz: not dz = {dz} m, \
@@ -618,10 +733,52 @@ impl Ground {
         while widths.iter().sum::<Float>() < depth {
             widths.push(widths[widths.len() - 1] * ratio);
         }
+        Ok(widths)
+    }
+
+    /// The depths (m) of a graded column's layers, top down: the surface
+    /// at 0, then each layer the distance `d` under the one above, the mean
+    /// of the two widths. Where a material that changes with depth is to be
+    /// read for `graded_with`.
+    pub fn graded_depths(dz: Float, depth: Float, ratio: Float) -> Result<Vec<Float>> {
+        let widths = Self::graded_widths(dz, depth, ratio)?;
+        let mut z = vec![0.0; widths.len()];
+        for i in 1..widths.len() {
+            z[i] = z[i - 1] + 0.5 * (widths[i - 1] + widths[i]);
+        }
+        Ok(z)
+    }
+
+    /// `graded` for a material that changes with depth: `conductivity`
+    /// (W/m/K) and `density` (kg/m3) one a layer, the material's own at each
+    /// layer's depth (`graded_depths`), in place of `prop`'s; either may be
+    /// left out. The widths are put into them here. The lunar regolith is
+    /// such a ground: denser and more conductive with depth (Hayne et al.
+    /// 2017).
+    pub fn graded_with(
+        prop: &Properties,
+        facets: usize,
+        dz: Float,
+        depth: Float,
+        ratio: Float,
+        conductivity: Option<&[Float]>,
+        density: Option<&[Float]>,
+    ) -> Result<(Self, Vec<Float>)> {
+        let widths = Self::graded_widths(dz, depth, ratio)?;
         let layers = widths.len();
+        for (name, given) in [("conductivity", conductivity), ("density", density)] {
+            if let Some(v) = given {
+                if v.len() != layers {
+                    bail!("{} values of {name} for the {layers} layers of this graded column: one a layer, at graded_depths", v.len());
+                }
+                if let Some((i, x)) = v.iter().enumerate().find(|(_, x)| !(**x > 0.0 && x.is_finite())) {
+                    bail!("the {name} of layer {i} is {x}: it must be positive");
+                }
+            }
+        }
         let mut ground = Self::new(prop, layers, facets)?;
-        ground.conductivity = Array2::from_shape_fn((layers, 1), |(i, _)| prop.conductivity * dz / widths[i]);
-        ground.density = Array2::from_shape_fn((layers, 1), |(i, _)| prop.density * widths[i] / dz);
+        ground.conductivity = Array2::from_shape_fn((layers, 1), |(i, _)| conductivity.map_or(prop.conductivity, |k| k[i]) * dz / widths[i]);
+        ground.density = Array2::from_shape_fn((layers, 1), |(i, _)| density.map_or(prop.density, |r| r[i]) * widths[i] / dz);
         ground.heat_capacity = Array2::from_elem((1, 1), prop.heat_capacity);
         Ok((ground, widths))
     }
@@ -630,6 +787,24 @@ impl Ground {
     /// broadcasts to.
     pub fn dim(&self) -> (usize, usize) {
         (self.layers, self.facets)
+    }
+
+    /// A `Ground` from its arrays, each of its own shape or one that
+    /// broadcasts to `(layers, facets)`, with nothing carried over yet.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        albedo: Array1<Float>,
+        emissivity: Array1<Float>,
+        conductivity: Array2<Float>,
+        density: Array2<Float>,
+        heat_capacity: Array2<Float>,
+        laws: Laws,
+        layers: usize,
+        facets: usize,
+    ) -> Result<Self> {
+        let ground = Self { albedo, emissivity, conductivity, density, heat_capacity, laws, layers, facets, remainder: RefCell::default() };
+        ground.view().check(layers, facets)?;
+        Ok(ground)
     }
 
     pub fn view(&self) -> GroundView<'_> {
@@ -674,6 +849,22 @@ pub struct GroundView<'a> {
 }
 
 impl<'a> GroundView<'a> {
+    /// One material as a ground: each of its properties one value for every
+    /// facet and every layer, and its laws. Nothing is carried from a step
+    /// to the next, as for the material itself.
+    pub fn of(prop: &'a Properties) -> Self {
+        let one = |v: &'a Float| ArrayView2::from_shape((1, 1), std::slice::from_ref(v)).expect("one value");
+        Self {
+            albedo: ArrayView1::from(std::slice::from_ref(&prop.albedo)),
+            emissivity: ArrayView1::from(std::slice::from_ref(&prop.emissivity)),
+            conductivity: one(&prop.conductivity),
+            density: one(&prop.density),
+            heat_capacity: one(&prop.heat_capacity),
+            laws: prop.laws,
+            remainder: None,
+        }
+    }
+
     /// Each array against `(layers, facets)`: its own shape, or one that
     /// broadcasts to it.
     pub fn check(&self, layers: usize, facets: usize) -> Result<()> {
@@ -808,9 +999,56 @@ pub fn solar_bc<'a>(
     thermal: impl Into<Thermal<'a>>,
     dz: Float,
 ) -> Result<()> {
-    surface_balance(t, thermal.into(), dz, cosi.len(), "cosines of incidence", Newton::default(), |i, albedo| {
-        radiation_sun(dau, cosi[i], albedo)
+    let thermal = thermal.into();
+    let laws = thermal.laws();
+    surface_balance(t, thermal, dz, cosi.len(), "cosines of incidence", Newton::default(), |i, albedo| {
+        radiation_sun(dau, cosi[i], laws.albedo_at(albedo, cosi[i]))
     })
+}
+
+/// What each facet absorbs of the direct sunlight (W/m2),
+///
+/// ```text
+/// S (1 - A(i)) max(cos i, 0) lit / r^2
+/// ```
+///
+/// `dau` the distance to the Sun (AU), `cosi` each facet's cosine of
+/// incidence, `lit` its lit share where something shadows it (1 without),
+/// and `A(i)` its albedo at that incidence: the albedo of `thermal`, with
+/// its `laws` where they change it with the angle. What `solar_bc` balances,
+/// for a step that takes a flux (`flux_bc`, `Stepper::step`), to which a
+/// script adds what the surface receives from others. The GPU's twin is
+/// `GpuStepper::insolate`.
+pub fn insolation<'a>(dau: Float, cosi: ArrayView1<'_, Float>, lit: Option<ArrayView1<'_, Float>>, thermal: impl Into<Thermal<'a>>) -> Result<Array1<Float>> {
+    let facets = cosi.len();
+    if !(dau > 0.0 && dau.is_finite()) {
+        bail!("the distance to the Sun is {dau} au: it must be positive");
+    }
+    if let Some(l) = &lit {
+        if l.len() != facets {
+            bail!("{} lit shares for {facets} cosines of incidence", l.len());
+        }
+        if let Some((i, v)) = l.indexed_iter().find(|(_, v)| !(**v >= 0.0 && **v <= 1.0)) {
+            bail!("the lit share of facet {i} is {v}: from 0 to 1");
+        }
+    }
+    let thermal = thermal.into();
+    let laws = thermal.laws();
+    let albedo = match &thermal {
+        Thermal::Body(p) => ArrayView1::from(std::slice::from_ref(&p.albedo)),
+        Thermal::Ground(g) => g.albedo,
+    };
+    if albedo.len() != facets && albedo.len() != 1 {
+        bail!("{} albedos for {facets} cosines of incidence", albedo.len());
+    }
+    Ok(Array1::from_shape_fn(facets, |i| {
+        let a0 = if albedo.len() == 1 { albedo[0] } else { albedo[i] };
+        let flux = radiation_sun(dau, cosi[i], laws.albedo_at(a0, cosi[i]));
+        match &lit {
+            Some(l) => flux * l[i],
+            None => flux,
+        }
+    }))
 }
 
 /// The surface boundary condition from an absorbed flux, every facet at once:
@@ -1104,6 +1342,98 @@ fn conduction_body(mut t: ArrayViewMut2<'_, Float>, prop: &Properties, dt: Float
     Ok(())
 }
 
+/// `heat_conduction` with one material, for a caller that keeps what a step
+/// cannot add to a temperature (`Stepper`'s explicit scheme): `rest`, laid
+/// out as `t`, and for each layer its largest step over its coldest
+/// temperature as last measured (`fast`, measured again where `measure`).
+/// A layer whose steps are large against its temperatures is stepped as
+/// `conduction_body` steps it, to the bit; one whose steps are a few
+/// spacings of its float or less (`CARRY_UNDER`, or a share of the
+/// differences under `CARRY_BELOW`) adds what the steps before left over
+/// and keeps what this one leaves.
+pub(super) fn conduction_body_kept(
+    mut t: ArrayViewMut2<'_, Float>,
+    prop: &Properties,
+    dt: Float,
+    dz: Float,
+    rest: &mut [Float],
+    fast: &mut [Float],
+    measure: bool,
+) -> Result<()> {
+    let (layers, facets) = t.dim();
+    if rest.len() != layers * facets || fast.len() != layers || t.as_slice_mut().is_none() {
+        // No remainder laid out as these temperatures: stepped without.
+        return conduction_body(t, prop, dt, dz);
+    }
+    let d = prop.diffusivity;
+    if !(d > 0.0) {
+        bail!(
+            "the diffusivity is {d}: compute it from the thermal inertia first, \
+             with compute_conductivity_diffusivity()"
+        );
+    }
+    let r = stability(d, dt, dz * dz);
+    // A few ulps over 1/2 are the rounding of a `dt` taken at the limit.
+    if r > 0.5 * (1.0 + 8.0 * Float::EPSILON) {
+        bail!(
+            "unstable: D dt / dz^2 = {r} > 0.5; dt can be {} s at most (stability_maxdt)",
+            stability_maxdt(d, dz * dz, 0.5)
+        );
+    }
+    if layers < 3 {
+        return Ok(());
+    }
+    let flat = t.as_slice_mut().expect("checked above");
+    // Each layer is stepped from the old values only: the one above as it
+    // was before it was stepped itself.
+    let mut above: Vec<Float> = flat[..facets].to_vec();
+    for i in 1..layers - 1 {
+        let (head, tail) = flat.split_at_mut((i + 1) * facets);
+        let (layer, below) = (&mut head[i * facets..], &tail[..facets]);
+        let rest = &mut rest[i * facets..(i + 1) * facets];
+        let carry = 2.0 * r < CARRY_BELOW || fast[i] < CARRY_UNDER;
+        let measured = match (carry, measure) {
+            (true, true) => body_layer::<true, true>(layer, below, &mut above, rest, r),
+            (true, false) => body_layer::<true, false>(layer, below, &mut above, rest, r),
+            (false, true) => body_layer::<false, true>(layer, below, &mut above, rest, r),
+            (false, false) => body_layer::<false, false>(layer, below, &mut above, rest, r),
+        };
+        if measure {
+            fast[i] = measured;
+        }
+    }
+    Ok(())
+}
+
+/// One layer of one material stepped, `conduction_body`'s own expression:
+/// with, where `CARRY`, what the steps before could not add put back and
+/// what this one cannot kept in `rest`. Gives, where `MEASURE`, the layer's
+/// largest step over its coldest temperature.
+#[inline(always)]
+fn body_layer<const CARRY: bool, const MEASURE: bool>(layer: &mut [Float], below: &[Float], above: &mut [Float], rest: &mut [Float], r: Float) -> Float {
+    let n = layer.len();
+    let (below, above, rest) = (&below[..n], &mut above[..n], &mut rest[..n]);
+    let (mut big, mut cold) = (0.0 as Float, Float::INFINITY);
+    for f in 0..n {
+        let old = layer[f];
+        let step = r * (above[f] - 2.0 * old + below[f]);
+        if MEASURE {
+            big = big.max(step.abs());
+            cold = cold.min(old.abs());
+        }
+        layer[f] = if CARRY {
+            let step = step + rest[f];
+            let next = old + step;
+            rest[f] = step - (next - old);
+            next
+        } else {
+            old + step
+        };
+        above[f] = old;
+    }
+    big / cold.max(Float::MIN_POSITIVE)
+}
+
 /// `heat_conduction` with a `Ground`: the conservative stencil, a layer at a
 /// time across the facets, from the old temperatures only.
 ///
@@ -1200,9 +1530,10 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
         let (mut layer, below) = t.multi_slice_mut((s![i, ..], s![i + 1, ..]));
         let mut rest = carried.values.row_mut(i);
         let rest = rest.as_slice_mut().expect("an array of its own, in order");
-        let (worst, least, lowest) = match (layer.as_slice_mut(), below.as_slice()) {
+        let (worst, least, lowest, fast) = match (layer.as_slice_mut(), below.as_slice()) {
             (Some(layer), Some(below)) => {
-                let step: LayerStep = match (carried.least[i] < CARRY_BELOW, measure) {
+                let carry = carried.least[i] < CARRY_BELOW || carried.fast[i] < CARRY_UNDER;
+                let step: LayerStep = match (carry, measure) {
                     (true, true) => step_layer::<true, true>,
                     (true, false) => step_layer::<true, false>,
                     (false, true) => step_layer::<false, true>,
@@ -1229,11 +1560,12 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
                     above[f] = v;
                     k_up[f] = kd;
                 }
-                (worst, least, lowest)
+                (worst, least, lowest, 0.0)
             }
         };
         if measure {
             carried.least[i] = least;
+            carried.fast[i] = fast;
         }
         if worst > limit || lowest < 0.0 {
             bail!(
@@ -1251,8 +1583,9 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
 /// step, with, where `CARRY`, what the steps before could not add put back
 /// and what this one cannot kept in `rest` -- `next - v` is what the float
 /// took of it. Gives the largest share of the differences around a node
-/// that a step takes and, where `MEASURE`, the smallest, and the smallest
-/// rate or conductivity, for the checks.
+/// that a step takes and, where `MEASURE`, the smallest, the smallest rate
+/// or conductivity, for the checks, and, where `MEASURE`, the layer's
+/// largest step over its coldest temperature.
 #[inline(always)]
 fn step_layer<const CARRY: bool, const MEASURE: bool>(
     layer: &mut [Float],
@@ -1262,11 +1595,12 @@ fn step_layer<const CARRY: bool, const MEASURE: bool>(
     (k_here, k_next, rho, c): (&[Float], &[Float], &[Float], &[Float]),
     rest: &mut [Float],
     dtdz2: Float,
-) -> (Float, Float, Float) {
+) -> (Float, Float, Float, Float) {
     let n = layer.len();
     let (below, above, k_up, rest) = (&below[..n], &mut above[..n], &mut k_up[..n], &mut rest[..n]);
     let (k_here, k_next, rho, c) = (&k_here[..n], &k_next[..n], &rho[..n], &c[..n]);
     let (mut worst, mut least, mut lowest) = (0.0 as Float, Float::INFINITY, 0.0 as Float);
+    let (mut big, mut cold) = (0.0 as Float, Float::INFINITY);
     for f in 0..n {
         let kd = harmonic(k_here[f], k_next[f]);
         let r = dtdz2 / (rho[f] * c[f]);
@@ -1278,6 +1612,10 @@ fn step_layer<const CARRY: bool, const MEASURE: bool>(
         lowest = lowest.min(r.min(kd));
         let v = layer[f];
         let step = r * (kd * (below[f] - v) - k_up[f] * (v - above[f]));
+        if MEASURE {
+            big = big.max(step.abs());
+            cold = cold.min(v.abs());
+        }
         layer[f] = if CARRY {
             let step = step + rest[f];
             let next = v + step;
@@ -1289,7 +1627,7 @@ fn step_layer<const CARRY: bool, const MEASURE: bool>(
         above[f] = v;
         k_up[f] = kd;
     }
-    (worst, least, lowest)
+    (worst, least, lowest, big / cold.max(Float::MIN_POSITIVE))
 }
 
 /// A row filled out from a broadcast one, remembering the value it holds,
@@ -1549,6 +1887,30 @@ use pyo3::prelude::*;
         super::flux_bc(t.as_array_mut(), flux.view(), &*prop.inner.borrow(), dz).map_err(value_error)
     }
 
+    /// What each facet absorbs of the direct sunlight (W/m2), `S (1 - A(i))
+    /// max(cos i, 0) lit / dau**2`: `dau` the distance to the Sun (AU),
+    /// `cosi` each facet's cosine of incidence, `lit` its lit share where
+    /// something shadows it, and `A(i)` the albedo of `prop` (the body's
+    /// `Properties`, or a `Ground` for each facet's own) at that incidence,
+    /// where `albedo_incidence` makes it change. What `solar_bc` balances,
+    /// for a step that takes a flux: add to it what the surface receives
+    /// from others, then `flux_bc` or `Stepper.step`.
+    #[cfg_attr(feature = "python", pyfunction)]
+    #[cfg_attr(feature = "python", pyo3(signature = (dau, cosi: "numpy.ndarray", prop: "Properties | Ground", lit: "numpy.ndarray | None" = None) -> "numpy.ndarray"))]
+    pub fn insolation<'py>(py: Python<'py>, dau: Float, cosi: &Bound<'py, PyAny>, prop: &Bound<'py, PyAny>, lit: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyArray1<Float>>> {
+        let cosi = per_facet(cosi, "cosi")?;
+        let lit = lit.map(|l| per_facet(l, "lit")).transpose()?;
+        let lit = lit.as_ref().map(|l| l.view());
+        let flux = if let Ok(g) = prop.extract::<PyRef<'_, Ground>>() {
+            let arrays = g.readonly(py)?;
+            super::insolation(dau, cosi.view(), lit, arrays.view())
+        } else {
+            let prop = body(prop)?;
+            super::insolation(dau, cosi.view(), lit, &*prop.inner.borrow())
+        };
+        Ok(flux.map_err(value_error)?.into_pyarray(py))
+    }
+
     /// The adiabatic bottom, every facet at once: no heat through the base
     /// of a column, its last layer, `t[-1]`, at the temperature of the one
     /// above -- `t[-1] = t[-2]`, the first-order form of `dT/dz = 0` there.
@@ -1704,8 +2066,13 @@ use pyo3::prelude::*;
     }
 
     impl Ground {
+        /// `(layers, facets)`.
+        pub(crate) fn dim(&self) -> (usize, usize) {
+            (self.layers, self.facets)
+        }
+
         /// A core `Ground`'s arrays, handed to numpy.
-        fn from_core(py: Python<'_>, g: super::Ground) -> Self {
+        pub(crate) fn from_core(py: Python<'_>, g: super::Ground) -> Self {
             let (layers, facets) = g.dim();
             Self {
                 layers,
@@ -1764,8 +2131,14 @@ use pyo3::prelude::*;
         /// conservative scheme on the graded layers exactly. Change them as
         /// for any `Ground`, but as widths: a value set whole is that of a
         /// `dz` layer.
+        ///
+        /// For a material that changes with depth, `conductivity` (W/m/K)
+        /// and `density` (kg/m3) one a layer, the material's own at each
+        /// layer's depth (`graded_depths`), in place of `prop`'s: the widths
+        /// are put into them here.
         #[staticmethod]
-        #[pyo3(signature = (prop, facets, dz, depth, ratio=1.2))]
+        #[pyo3(signature = (prop, facets, dz, depth, ratio=1.2, conductivity=None, density=None))]
+        #[allow(clippy::too_many_arguments)]
         fn graded(
             py: Python<'_>,
             prop: crate::py::tpm::properties::Properties,
@@ -1773,9 +2146,31 @@ use pyo3::prelude::*;
             dz: Float,
             depth: Float,
             ratio: Float,
+            conductivity: Option<&Bound<'_, PyAny>>,
+            density: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
-            let (g, _) = super::Ground::graded(&prop.inner.borrow(), facets, dz, depth, ratio).map_err(value_error)?;
+            let per_layer = |v: Option<&Bound<'_, PyAny>>, name: &str| -> PyResult<Option<Vec<Float>>> {
+                v.filter(|v| !v.is_none()).map(|v| per_facet(v, name).map(|a| a.to_vec())).transpose()
+            };
+            let (k, rho) = (per_layer(conductivity, "conductivity")?, per_layer(density, "density")?);
+            let (g, _) = super::Ground::graded_with(&prop.inner.borrow(), facets, dz, depth, ratio, k.as_deref(), rho.as_deref()).map_err(value_error)?;
             Ok(Self::from_core(py, g))
+        }
+
+        /// The depths (m) of a graded column's layers, top down, the surface
+        /// at 0: where a material that changes with depth is to be read, for
+        /// `graded`'s `conductivity` and `density`.
+        ///
+        /// ```python
+        /// z = core.Ground.graded_depths(dz, 2.0)
+        /// rho = 1800.0 - 700.0 * numpy.exp(-z / 0.06)                # the Moon's (Hayne et al. 2017)
+        /// k = 3.4e-3 - (3.4e-3 - 7.4e-4) * (1800.0 - rho) / 700.0
+        /// ground = core.Ground.graded(prop, facets, dz, 2.0, conductivity=k, density=rho)
+        /// ```
+        #[staticmethod]
+        #[pyo3(signature = (dz, depth, ratio=1.2))]
+        fn graded_depths<'py>(py: Python<'py>, dz: Float, depth: Float, ratio: Float) -> PyResult<Bound<'py, PyArray1<Float>>> {
+            Ok(super::Ground::graded_depths(dz, depth, ratio).map_err(value_error)?.into_pyarray(py))
         }
 
         /// The temperatures' layers, the first axis of every per-layer array.
@@ -1872,13 +2267,7 @@ use pyo3::prelude::*;
 
         #[setter]
         fn set_radiative_conductivity(&mut self, chi: Float) -> PyResult<()> {
-            if !(chi >= 0.0 && chi.is_finite()) {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "radiative_conductivity is {chi}: it must be finite and not negative"
-                )));
-            }
-            self.laws.radiative = chi;
-            Ok(())
+            self.laws.set_radiative(chi).map_err(value_error)
         }
 
         /// The heat capacity as a polynomial of the temperature, `c(T) =
@@ -1895,21 +2284,25 @@ use pyo3::prelude::*;
         /// :pytype: Sequence[float] | None
         #[setter]
         fn set_heat_capacity_polynomial(&mut self, v: Option<Vec<Float>>) -> PyResult<()> {
-            self.laws.heat_capacity = match v {
-                None => None,
-                Some(a) if (1..=5).contains(&a.len()) && a.iter().all(|x| x.is_finite()) => {
-                    let mut full = [0.0; 5];
-                    full[..a.len()].copy_from_slice(&a);
-                    Some(full)
-                }
-                Some(a) => {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "heat_capacity_polynomial takes 1 to 5 finite coefficients, from the constant up: got {}",
-                        a.len()
-                    )));
-                }
-            };
-            Ok(())
+            self.laws.set_heat_capacity(v.as_deref()).map_err(value_error)
+        }
+
+        /// `(a, b)` of an albedo that grows with the Sun's angle of incidence
+        /// `i`, `A(i) = A0 + a (i / 45 deg)**3 + b (i / 90 deg)**8`, `A0`
+        /// being `albedo`, the albedo at normal incidence: `(0.06, 0.25)` for
+        /// the Moon (Hayne et al. 2017, equation A8). `None`, the default,
+        /// for an albedo that does not change. Read where the sunlight is
+        /// computed from the Sun's direction: `solar_bc`, `insolation`, and
+        /// `GpuStepper.step_sun` and `insolate`.
+        #[getter]
+        fn albedo_incidence(&self) -> Option<(Float, Float)> {
+            (self.laws.albedo != [0.0, 0.0]).then_some((self.laws.albedo[0], self.laws.albedo[1]))
+        }
+
+        /// :pytype: tuple[float, float] | None
+        #[setter]
+        fn set_albedo_incidence(&mut self, v: Option<(Float, Float)>) -> PyResult<()> {
+            self.laws.set_albedo(v.map(|(a, b)| [a, b])).map_err(value_error)
         }
 
         /// The largest stable time step (s) for layers `dz` (m) apart, over
@@ -2102,6 +2495,107 @@ mod tests {
         };
         p.compute_conductivity_diffusivity();
         p
+    }
+
+    /// A graded column of a material that changes with depth: the layers'
+    /// depths, and the conductivity and density given at them, with the
+    /// widths put in as `graded` puts them.
+    #[test]
+    fn a_graded_ground_takes_its_material_by_depth() {
+        let prop = surface(100.0);
+        let (dz, depth, ratio) = (2e-3, 0.5, 1.2);
+        let (plain, widths) = Ground::graded(&prop, 2, dz, depth, ratio).unwrap();
+        assert_eq!(widths, Ground::graded_widths(dz, depth, ratio).unwrap());
+        let z = Ground::graded_depths(dz, depth, ratio).unwrap();
+        assert_eq!((z[0], z.len()), (0.0, widths.len()));
+        assert!((z[1] - dz).abs() < 1e-9 && (z[2] - 2.0 * dz).abs() < 1e-9, "the three top layers are dz apart");
+        for i in 1..z.len() {
+            assert!((z[i] - z[i - 1] - 0.5 * (widths[i - 1] + widths[i])).abs() < 1e-6 * z[i]);
+        }
+        assert!(z[z.len() - 1] > 0.8 * depth && widths.iter().sum::<Float>() >= depth);
+        // The material's own values at each depth give `graded`'s arrays.
+        let k = vec![prop.conductivity; z.len()];
+        let rho = vec![prop.density; z.len()];
+        let (same, _) = Ground::graded_with(&prop, 2, dz, depth, ratio, Some(&k), Some(&rho)).unwrap();
+        assert_eq!((same.conductivity.clone(), same.density.clone()), (plain.conductivity.clone(), plain.density.clone()));
+        // Denser and more conductive with depth: the widths are in them.
+        let deep: Vec<Float> = z.iter().map(|z| prop.conductivity * (1.0 + 10.0 * z)).collect();
+        let (g, _) = Ground::graded_with(&prop, 2, dz, depth, ratio, Some(&deep), None).unwrap();
+        let last = z.len() - 1;
+        assert!((g.conductivity[[last, 0]] / (deep[last] * dz / widths[last]) - 1.0).abs() < 1e-6);
+        assert_eq!(g.density, plain.density);
+        assert!(Ground::graded_with(&prop, 2, dz, depth, ratio, Some(&deep[1..]), None).is_err());
+        assert!(Ground::graded_with(&prop, 2, dz, depth, ratio, None, Some(&vec![0.0; z.len()])).is_err());
+        assert!(Ground::graded_depths(dz, dz, ratio).is_err());
+    }
+
+    /// An albedo that grows with the angle of incidence: the Moon's law at
+    /// the angles where its formula is plain, the sunlight absorbed with
+    /// it, and nothing changed without it.
+    /// A threshold under the spacing of the temperature's own float cannot
+    /// be met: the iterations ran out between two neighbouring floats and
+    /// the balance was refused. It stops at the spacing now, on the root.
+    #[test]
+    fn newtons_method_stops_at_a_floats_spacing() {
+        let se = 0.9 * crate::util::STEFAN_BOLTZMANN;
+        let flux: Float = 1220.0;
+        let exact = (flux as f64 / se as f64).powf(0.25);
+        for threshold in [1e-1, 1e-4, 1e-6, 0.0] {
+            let newton = Newton { threshold, iterations: 40 };
+            let x = newton_balance(300.0, flux, se, 0.0, &Laws::NONE, 0.0, 0.0, newton).unwrap();
+            let budget = if threshold > 1e-2 { 0.05 } else { 4.0 * (Float::EPSILON as f64) * exact };
+            assert!((x as f64 - exact).abs() <= budget, "threshold {threshold}: {x} K for {exact} K");
+        }
+    }
+
+    #[test]
+    fn the_albedo_follows_the_angle_of_incidence() {
+        let mut laws = Laws::NONE;
+        assert_eq!(laws.albedo_at(0.12, 0.3), 0.12);
+        laws.albedo = Laws::MOON_ALBEDO;
+        let at = |deg: Float| laws.albedo_at(0.12, deg.to_radians().cos());
+        assert!((at(0.0) - 0.12).abs() < 1e-6);
+        assert!((at(45.0) - (0.12 + 0.06 + 0.25 / 256.0)).abs() < 1e-5, "{}", at(45.0));
+        assert!((at(90.0) - (0.12 + 0.06 * 8.0 + 0.25)).abs() < 1e-5, "{}", at(90.0));
+        assert!(laws.set_albedo(Some([-0.1, 0.0])).is_err() && laws.set_albedo(None).is_ok());
+        assert_eq!(laws, Laws::NONE);
+
+        // The sunlight a facet absorbs: `radiation_sun` without a law, to the bit.
+        let mut prop = surface(100.0);
+        prop.albedo = 0.12;
+        let cosi = ndarray::array![1.0, 0.5, 0.0, -0.4];
+        let lit = ndarray::array![1.0, 0.5, 1.0, 1.0];
+        let plain = insolation(1.2, cosi.view(), None, &prop).unwrap();
+        for i in 0..4 {
+            assert_eq!(plain[i], radiation_sun(1.2, cosi[i], 0.12));
+        }
+        prop.laws.albedo = Laws::MOON_ALBEDO;
+        let lawful = insolation(1.2, cosi.view(), Some(lit.view()), &prop).unwrap();
+        assert_eq!(lawful[0], plain[0], "at normal incidence the albedo is the one given");
+        let a60: Float = 0.12 + 0.06 * (60.0 as Float / 45.0).powi(3) + 0.25 * (60.0 as Float / 90.0).powi(8);
+        assert!((lawful[1] / (0.5 * radiation_sun(1.2, 0.5, a60)) - 1.0).abs() < 1e-5, "{}", lawful[1]);
+        assert!(lawful[1] < 0.5 * plain[1], "a higher albedo at 60 degrees, and half the facet in shadow");
+        assert_eq!((lawful[2], lawful[3]), (0.0, 0.0));
+
+        // `solar_bc` balances that flux, for one material and for a ground with each facet's own albedo.
+        let (layers, dz) = (8, 2e-3);
+        let (mut a, mut b) = (columns(layers, 4, 220.0), columns(layers, 4, 220.0));
+        solar_bc(a.view_mut(), 1.2, cosi.view(), &prop, dz).unwrap();
+        flux_bc(b.view_mut(), insolation(1.2, cosi.view(), None, &prop).unwrap().view(), &prop, dz).unwrap();
+        assert_eq!(a, b);
+        let mut ground = Ground::new(&prop, layers, 4).unwrap();
+        assert_eq!(ground.laws.albedo, Laws::MOON_ALBEDO, "a ground made from a material has its laws");
+        ground.albedo = ndarray::array![0.05, 0.12, 0.2, 0.3];
+        let per_facet = insolation(1.2, cosi.view(), None, &ground).unwrap();
+        assert!(per_facet[0] > plain[0] && (per_facet[1] / lawful[1] - 2.0).abs() < 1e-5);
+        let (mut a, mut b) = (columns(layers, 4, 220.0), columns(layers, 4, 220.0));
+        solar_bc(a.view_mut(), 1.2, cosi.view(), &ground, dz).unwrap();
+        flux_bc(b.view_mut(), per_facet.view(), &ground, dz).unwrap();
+        assert_eq!(a, b);
+
+        assert!(insolation(0.0, cosi.view(), None, &prop).is_err());
+        assert!(insolation(1.0, cosi.view(), Some(ndarray::array![1.0].view()), &prop).is_err());
+        assert!(insolation(1.0, cosi.view(), Some(ndarray::array![1.0, 1.5, 0.0, 0.0].view()), &prop).is_err());
     }
 
     /// Every facet at once is each column on its own: the same Newton

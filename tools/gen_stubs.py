@@ -298,7 +298,8 @@ def parse(src: str):
 
     # `impl Foo {` or `impl super::config::Foo {`: a generated block may live
     # in another file from the struct it extends.
-    for im in re.finditer(r"#\[pymethods\]\s*impl (?:[\w:]+::)?(\w+) \{", src):
+    # `#[pymethods]`, or with its crate as `src/py/tpm/roughness.rs` writes it.
+    for im in re.finditer(r"#\[(?:pyo3::)?pymethods\]\s*impl (?:[\w:]+::)?(\w+) \{", src):
         cls = im.group(1)
         if cls not in by_name:
             continue
@@ -455,8 +456,13 @@ def rust_functions() -> dict:
                     for n in order
                     if n in ("*", "/") or n.startswith("*") or n in types
                 ]
-            found[name] = (params, override or (py_type(ret) if ret else "None"), doc)
-    return found
+            # One name, one function: a stub finds a re-exported function by its
+            # name alone, so a second of the same name would silently take the
+            # first one's place in every stub that re-exports it.
+            if name in found and found[name][3] != rs:
+                raise SystemExit(f"#[pyfunction] {name} in {found[name][3]} and {rs}: give one another Python name")
+            found[name] = (params, override or (py_type(ret) if ret else "None"), doc, rs)
+    return {name: entry[:3] for name, entry in found.items()}
 
 
 def rust_constants() -> dict:
@@ -739,6 +745,10 @@ TARGETS = {
     "src/tpm/stepper.rs": "kalast/tpm/core.pyi",
     # The exchange between facets keeps its binding beside the physics too.
     "src/tpm/exchange.rs": "kalast/tpm/exchange.pyi",
+    # Both roughness models in one module: Kuehrt's correction (`Crater`, its binding under src/py/) and the
+    # craters in the boundary condition (`CraterColumns`, its binding beside the physics).
+    "src/py/tpm/roughness.rs": "kalast/tpm/roughness.pyi",
+    "src/tpm/craters.rs": "kalast/tpm/roughness.pyi",
     # Not under src/py/: `scattering` keeps its `#[pyclass]` inline with the
     # physics rather than in a separate binding file, since the struct is
     # the same either way and splitting it would put the parameter docs a

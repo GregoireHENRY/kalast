@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use glam::Mat4;
-
-use crate::{Float, Vec3};
+use crate::{Float, Mat4, Precision, Vec3};
 
 /// The light's projection, and deliberately **not** reversed-Z while the
 /// camera's is.
@@ -542,7 +540,7 @@ fn diagnose(
 
         let (mut l, mut r, mut b, mut t, mut n, mut f) = (true, true, true, true, true, true);
         for c in bounds.corners() {
-            let p = *view_proj * glam::Vec4::new(c.x, c.y, c.z, 1.0);
+            let p = *view_proj * c.single().extend(1.0);
             l &= p.x < -p.w;
             r &= p.x > p.w;
             b &= p.y < -p.w;
@@ -572,13 +570,7 @@ fn diagnose(
     }
 
     if config.light.cube_show {
-        let p = *view_proj
-            * glam::Vec4::new(
-                simulation.sun.pos.x,
-                simulation.sun.pos.y,
-                simulation.sun.pos.z,
-                1.0,
-            );
+        let p = *view_proj * simulation.sun.pos.single().extend(1.0);
         // Only the far plane: the cube being off to one side is the user
         // looking elsewhere, which is not a fault worth warning about. Under
         // reversed-Z that is z < 0; `p.z > p.w` is the near plane, and warned
@@ -986,7 +978,7 @@ fn axis_label_screen(
     labels
         .iter()
         .filter_map(|l| {
-            let clip = *view_proj * glam::Vec4::new(l.world.x, l.world.y, l.world.z, 1.0);
+            let clip = *view_proj * glam::Vec4::new(l.world.x as f32, l.world.y as f32, l.world.z as f32, 1.0);
             if clip.w <= 0.0 {
                 return None;
             }
@@ -1303,6 +1295,10 @@ pub struct Window {
     /// (`take_facet_results`).
     pub facet_wanted: Vec<usize>,
     facet_results: Vec<(usize, Vec<f32>)>,
+    /// Buffers a body's per-facet lit fractions are written into each frame on the GPU, nothing read back
+    /// (`sim.shadows_into`), set by the app as it begins one; the pass that turns the answers into them.
+    pub facet_targets: Vec<(usize, wgpu::Buffer)>,
+    facet_lit: Option<crate::app::facet_lit::FacetLit>,
     /// Ray-traced per-facet shadows in the UI app, a range of facets a turn
     /// of the loop (`raytrace::FacetPass`): the bodies to go, the one in
     /// hand, the answers so far.
@@ -1785,7 +1781,8 @@ impl Window {
             view_proj: simulation
                 .camera
                 .view_proj(size.width as Float / size.height as Float)
-                .unwrap(),
+                .unwrap()
+                .single(),
         };
 
         // Light needsmto be optimized in pos/proj znear/far/side
@@ -1796,10 +1793,11 @@ impl Window {
                 .sun
                 // .view_proj(size.width as Float / size.height as Float)
                 .view_proj(1.0)
-                .unwrap(),
+                .unwrap()
+                .single(),
 
-            pos: simulation.sun.pos,
-            color: super::gpu::color_vec3(&config.light.color) * config.light.exposure as Float,
+            pos: simulation.sun.pos.single(),
+            color: (super::gpu::color_vec3(&config.light.color) * config.light.exposure as Float).single(),
             ..Default::default()
         };
 
@@ -1883,6 +1881,8 @@ impl Window {
             held: None,
             facet_wanted: Vec::new(),
             facet_results: Vec::new(),
+            facet_targets: Vec::new(),
+            facet_lit: None,
             facet_job: None,
             facet_ms_per_facet: 1e-4,
             bands_now: false,
@@ -2022,6 +2022,57 @@ impl Window {
             &self.meshes[1..],
         );
         (pixels, offsets, w, h)
+    }
+
+    /// The thermal image (`sim.request_thermal_image`): each pixel the radiance of the facet it sees, from
+    /// `source`, on the GPU, then read back; `(pixels, width, height)`. A source on the GPU is put together there,
+    /// each body's block where the facet-id pass numbers its facets.
+    pub fn thermal_image(&mut self, source: &crate::app::simulation::ThermalSource) -> Option<(Vec<f32>, u32, u32)> {
+        use wgpu::util::DeviceExt;
+        let (w, h) = self.render_size;
+        if self.facet_id.is_none() {
+            self.facet_id = Some(super::facet_id::FacetIdPass::new(&self.device, &self.uniforms.view.layout, w, h));
+        }
+        let total: u64 = self.meshes[1..].iter().map(|m| m.n_facets() as u64).sum();
+        let (buffer, stride, band) = match source {
+            crate::app::simulation::ThermalSource::Host(values) => {
+                if values.len() as u64 != total {
+                    return None;
+                }
+                let b = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("thermal image radiance"),
+                    contents: bytemuck::cast_slice(values),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                (b, 1, 0)
+            }
+            crate::app::simulation::ThermalSource::Gpu { parts, band } => {
+                let bands = parts.first().map_or(1, |p| p.2);
+                if parts.iter().map(|p| p.1 as u64).sum::<u64>() != total || parts.iter().any(|p| p.2 != bands) || *band >= bands {
+                    return None;
+                }
+                let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("thermal image radiance"),
+                    size: 4 * total.max(1) * bands as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thermal image radiance") });
+                let mut at = 0u64;
+                for (part, n, nb) in parts {
+                    let size = 4 * *n as u64 * *nb as u64;
+                    encoder.copy_buffer_to_buffer(part, 0, &b, at, size);
+                    at += size;
+                }
+                self.queue.submit(Some(encoder.finish()));
+                (b, bands, *band)
+            }
+        };
+        let pass = self.facet_id.as_mut().unwrap();
+        pass.resize(&self.device, w, h);
+        let camera_bind_group = self.uniforms.view.bind_group(&self.device);
+        let pixels = pass.thermal_image(&self.device, &self.queue, &camera_bind_group, &self.meshes[1..], &buffer, stride, band);
+        Some((pixels, w, h))
     }
 
     /// The facet under one pixel of the render target.
@@ -2875,7 +2926,7 @@ impl Window {
                 super::uniform::COLORMAP_SIZE,
             );
             for (i, c) in lut.iter().enumerate() {
-                self.uniforms.colormap.uniform.lut[i] = crate::Vec4::new(c[0], c[1], c[2], 1.0);
+                self.uniforms.colormap.uniform.lut[i] = glam::Vec4::new(c[0], c[1], c[2], 1.0);
             }
             self.queue.write_buffer(
                 &self.uniforms.colormap.buffer,
@@ -2889,7 +2940,9 @@ impl Window {
             bytemuck::bytes_of(&self.uniforms.globals.uniform),
         );
 
-        self.uniforms.view.uniform.camera.view_proj = simulation
+        // In the engine's precision here, for what the CPU computes with it
+        // below; the GPU's copy is single.
+        let mut camera_view_proj: Mat4 = simulation
             .camera
             .view_proj(width as Float / height as Float)
             .unwrap();
@@ -2902,8 +2955,9 @@ impl Window {
                 (-2.0 * jy / height as f32) as Float,
                 0.0,
             ));
-            self.uniforms.view.uniform.camera.view_proj = shift * self.uniforms.view.uniform.camera.view_proj;
+            camera_view_proj = shift * camera_view_proj;
         }
+        self.uniforms.view.uniform.camera.view_proj = camera_view_proj.single();
 
         // The level-of-detail cuts, the camera's first: what it can see of
         // each large mesh, only as fine as the image can show it (`lod`).
@@ -2930,7 +2984,7 @@ impl Window {
         let mut lod_looks: Vec<Option<super::lod::Seen>> = (0..n_bodies).map(|_| None).collect();
         let camera_pixel;
         {
-            let vp = self.uniforms.view.uniform.camera.view_proj;
+            let vp = camera_view_proj;
             let proj = simulation.camera.projection.mat(width as Float / height as Float);
             // A pixel, at the centre: an angle in perspective, a length in
             // an orthographic view.
@@ -3182,7 +3236,7 @@ impl Window {
             } else {
                 layer
             };
-            self.uniforms.view.uniform.light.view_proj_layers[i] = layer.view_proj;
+            self.uniforms.view.uniform.light.view_proj_layers[i] = layer.view_proj.single();
             // A point of the body uses its near layer only inside what the
             // layer was fitted to: the widening holds the penumbrae reaching
             // in, which a walk from nearer the edge would run past; and no
@@ -3268,13 +3322,13 @@ impl Window {
                 },
                 self.shadow_resolution,
             );
-            self.uniforms.view.uniform.light.layer_bias[i] = crate::Vec4::new(
+            self.uniforms.view.uniform.light.layer_bias[i] = glam::Vec4::new(
                 config
                     .shadows.normal_offset_scale
-                    .unwrap_or(fit.normal_offset_scale) as Float,
-                config.shadows.bias_scale.unwrap_or(fit.bias_scale) as Float,
-                config.shadows.bias_minimum.unwrap_or(fit.bias_minimum) as Float,
-                fit.texel_depth as Float,
+                    .unwrap_or(fit.normal_offset_scale) as f32,
+                config.shadows.bias_scale.unwrap_or(fit.bias_scale) as f32,
+                config.shadows.bias_minimum.unwrap_or(fit.bias_minimum) as f32,
+                fit.texel_depth as f32,
             );
 
             // With the Sun a disc, the body apart from the others: a map
@@ -3349,8 +3403,8 @@ impl Window {
                     plan.own,
                     &self.shadow_casters[i],
                     &self.shadow_others[i],
-                    self.uniforms.view.uniform.light.view_proj_layers[i],
-                    self.uniforms.view.uniform.light.layer_bias[i],
+                    Mat4::of_single(self.uniforms.view.uniform.light.view_proj_layers[i]),
+                    crate::Vec4::of_single(self.uniforms.view.uniform.light.layer_bias[i]),
                 );
                 match &self.shadow_cache[i] {
                     Some(kept) if kept.still(&now, limit) => {
@@ -3359,8 +3413,9 @@ impl Window {
                             kept.view_proj
                         } else {
                             kept.view_proj * kept.mat * now.mat.inverse()
-                        };
-                        self.uniforms.view.uniform.light.layer_bias[i] = kept.bias;
+                        }
+                        .single();
+                        self.uniforms.view.uniform.light.layer_bias[i] = kept.bias.single();
                         self.shadow_reuse[i] = true;
                     }
                     _ => self.shadow_cache[i] = Some(now),
@@ -3382,14 +3437,14 @@ impl Window {
         self.uniforms.view.uniform.light.view_proj =
             self.uniforms.view.uniform.light.view_proj_layers[0];
 
-        self.uniforms.view.uniform.light.pos = simulation.sun.pos;
+        self.uniforms.view.uniform.light.pos = simulation.sun.pos.single();
         // Every frame, like the position. It was written once when the window
         // was made and never again, so `light_color` was documented as live
         // and was not: setting it from the config panel, or from a callback,
         // did nothing, and only a value set before `start()` ever reached the
         // shader.
         self.uniforms.view.uniform.light.color =
-            super::gpu::color_vec3(&config.light.color) * config.light.exposure as Float;
+            (super::gpu::color_vec3(&config.light.color) * config.light.exposure as Float).single();
         self.uniforms.view.uniform.light.sun_radius = config.light.disc_radius();
         // Whether `Passes::render` runs the penumbra pass this frame, for
         // the main pass to read what it found.
@@ -3462,7 +3517,7 @@ impl Window {
                     }
                     _ => (0.0, config.grid.axis_x_color, config.grid.axis_y_color),
                 };
-                let vp = self.uniforms.view.uniform.camera.view_proj;
+                let vp = camera_view_proj;
                 self.passes.grid.upload(
                     &self.queue,
                     super::pass::grid::Uniform {
@@ -4202,7 +4257,7 @@ impl Window {
             self.timer.as_ref().filter(|_| config.debug.gpu_timing),
             !axes_after_export,
             self.render_size,
-            self.uniforms.view.uniform.camera.view_proj,
+            Mat4::of_single(self.uniforms.view.uniform.camera.view_proj),
         );
 
         if let (Some(texture), false) = (&surface_texture, axes_after_export) {
@@ -4296,6 +4351,7 @@ impl Window {
     /// (`continue_facets`).
     fn begin_facets(&mut self) {
         self.facet_results.clear();
+        self.write_facet_targets();
         let wanted = std::mem::take(&mut self.facet_wanted);
         if wanted.is_empty() {
             return;
@@ -4307,6 +4363,39 @@ impl Window {
         for body in wanted {
             let answer = self.facet_shadow_fractions(body);
             self.facet_results.push((body, answer));
+        }
+    }
+
+    /// Each body's per-facet lit fractions written into the buffers asked for
+    /// (`facet_targets`), on the GPU: the same passes as `facet_shadow_fractions`,
+    /// maps' or rays', whole rather than a range a turn, and nothing read back.
+    fn write_facet_targets(&mut self) {
+        let targets = std::mem::take(&mut self.facet_targets);
+        if targets.is_empty() {
+            return;
+        }
+        let lit = self.facet_lit.get_or_insert_with(|| crate::app::facet_lit::FacetLit::new(&self.device));
+        let mut bodies: Vec<usize> = targets.iter().map(|(b, _)| *b).collect();
+        bodies.sort_unstable();
+        bodies.dedup();
+        for body in bodies {
+            let Some(mesh) = self.meshes.get(1 + body) else {
+                continue;
+            };
+            let to: Vec<&wgpu::Buffer> = targets.iter().filter(|(b, _)| *b == body).map(|(_, t)| t).collect();
+            if self.rays
+                && let Some(rt) = self.raytrace.as_ref()
+            {
+                let light = &self.uniforms.view.uniform.light;
+                let sun = [light.pos.x as f32, light.pos.y as f32, light.pos.z as f32];
+                let guide = self
+                    .ray_guided
+                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh))
+                    .flatten();
+                rt.facet_shadows_into(&self.device, &self.queue, body, mesh, sun, light.sun_radius, self.ray_samples, self.ray_probe, guide.as_ref(), lit, &to);
+            } else {
+                self.passes.penumbra.facets_into(&self.device, &self.queue, &self.passes.bindings, mesh, lit, &to);
+            }
         }
     }
 
@@ -4854,7 +4943,7 @@ fn build_globals(
         gamma: config.shading.gamma.unwrap_or(0.0) as f32,
 
         ambient_strength: config.light.ambient,
-        light_cube_scale: config.light.cube_scale,
+        light_cube_scale: config.light.cube_scale as f32,
 
         shadow_resolution: config.shadows.resolution,
         shadow_bias_scale: config
@@ -4875,7 +4964,7 @@ fn build_globals(
 
         wireframe_mode: config.wireframe.mode,
         wireframe_width: config.wireframe.width,
-        wireframe_color: super::gpu::color_vec3(&config.wireframe.color),
+        wireframe_color: super::gpu::color_vec3(&config.wireframe.color).single(),
 
         ..Default::default()
     }
@@ -5177,7 +5266,7 @@ mod tests {
 
         let view_proj = eye.view_proj(1.0).expect("a basis");
         let config = crate::app::config::Config::default();
-        let d = diagnose(&sim, &config, &view_proj);
+        let d = diagnose(&sim, &config, &view_proj.single());
 
         assert_eq!(d.n_bodies, 4);
         assert_eq!(d.n_visible, 1, "only the one in front is visible");

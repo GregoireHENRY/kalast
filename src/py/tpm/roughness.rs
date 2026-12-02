@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 #[pyo3::pyclass(from_py_object, name = "Crater", module = "kalast._rs.tpm.roughness")]
 #[derive(Clone)]
 pub struct Crater {
-    inner: crate::tpm::roughness::Crater,
+    pub(crate) inner: crate::tpm::roughness::Crater,
 }
 
 #[pyo3::pymethods]
@@ -54,9 +54,9 @@ impl Crater {
     /// Correction over arrays of angles, elementwise. Radians.
     fn correction_many<'py>(
         slf: pyo3::Bound<'py, Self>,
-        sun: numpy::PyReadonlyArray1<'_, f64>,
-        det: numpy::PyReadonlyArray1<'_, f64>,
-        psi: numpy::PyReadonlyArray1<'_, f64>,
+        sun: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+        det: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+        psi: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
     ) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f64>>> {
         let py = slf.py();
         let this = slf.borrow();
@@ -72,6 +72,26 @@ impl Crater {
         Ok(numpy::PyArray1::from_vec(py, out))
     }
 
+    /// The correction for each facet of `normals` (`(facets, 3)`), the Sun and the detector in the directions
+    /// `sun` and `det` of the normals' frame: one a facet. The angles are `angles`'.
+    fn corrections<'py>(
+        slf: pyo3::Bound<'py, Self>,
+        normals: &pyo3::Bound<'py, pyo3::PyAny>,
+        sun: [f64; 3],
+        det: [f64; 3],
+    ) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f64>>> {
+        let normals = crate::tpm::craters::py::rows_of(normals, "normals")?;
+        let out = slf.borrow().inner.corrections(&normals, sun, det);
+        Ok(numpy::PyArray1::from_vec(slf.py(), out))
+    }
+
+    /// `(incidence, emission, psi)` (rad) of a facet of normal `normal` with the Sun and the detector in the
+    /// directions `sun` and `det`, any lengths, one frame: `psi` the angle between their projections on the facet.
+    #[staticmethod]
+    fn angles(normal: [f64; 3], sun: [f64; 3], det: [f64; 3]) -> (f64, f64, f64) {
+        crate::tpm::roughness::Crater::angles(normal, sun, det)
+    }
+
     /// A lookup table over a regular grid of the three angles, in degrees.
     ///
     /// Shape `(n_sun, n_det, n_psi)`. This is the thing that made the MATLAB
@@ -80,9 +100,9 @@ impl Crater {
     /// per epoch thereafter.
     fn table<'py>(
         slf: pyo3::Bound<'py, Self>,
-        sun_deg: numpy::PyReadonlyArray1<'_, f64>,
-        det_deg: numpy::PyReadonlyArray1<'_, f64>,
-        psi_deg: numpy::PyReadonlyArray1<'_, f64>,
+        sun_deg: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+        det_deg: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+        psi_deg: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
     ) -> PyResult<pyo3::Bound<'py, numpy::PyArray3<f64>>> {
         let py = slf.py();
         let this = slf.borrow();

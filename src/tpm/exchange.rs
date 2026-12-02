@@ -94,6 +94,127 @@ impl ViewFactors {
         Self { columns: triangles.len(), start, column, value }
     }
 
+    /// Between every pair of triangles that see each other, with what stands between them: the exact factor
+    /// times the share of the rays between `points` points on each (1, 4 or 16, spread evenly) that no other
+    /// triangle crosses, each ray weighed by the factor's integrand between its ends. A third facet of the body or of another body in the way counts, as it does for the GPU's
+    /// hemicube; give every body's triangles in one frame. Factors at or under `threshold` are left out.
+    ///
+    /// The pairs are tested by the faces each turns to the other first, so a body that is convex everywhere costs
+    /// little; then four rays between the middles of their quarters, and all of them only where those disagree,
+    /// through a tree of the triangles' boxes (`rays::Bvh`), on every core. Something that hides less than about
+    /// a quarter of a facet from all four is missed, as the GPU's shadows miss what their first rays do; with
+    /// `probe` false all the rays are traced everywhere.
+    pub fn visible(triangles: &[Triangle], points: usize, threshold: Float, probe: bool) -> Result<Self> {
+        let level = match points {
+            1 => 0,
+            4 => 1,
+            16 => 2,
+            _ => bail!("{points} points a triangle for the rays between two: 1, 4 or 16"),
+        };
+        if !(threshold >= 0.0 && threshold.is_finite()) {
+            bail!("a threshold of {threshold}: 0 or more");
+        }
+        let n = triangles.len();
+        let wide: Vec<crate::rays::Triangle> = triangles.iter().map(|t| t.map(|p| [p.x as f64, p.y as f64, p.z as f64])).collect();
+        let bvh = crate::rays::Bvh::new(&wide);
+        let facets: Vec<Facet> = wide.iter().map(|t| Facet::of(t, level)).collect();
+        // Each row's pairs with the facets after it: (j, F_ij, F_ji).
+        let pairs = each(n, |i| {
+            let a = &facets[i];
+            let mut row = Vec::new();
+            if !(a.area > 0.0) {
+                return row;
+            }
+            for j in i + 1..n {
+                let b = &facets[j];
+                if !(b.area > 0.0) || !a.faces(b) || !b.faces(a) {
+                    continue;
+                }
+                let f_ab = view_factor::exact(&triangles[i], &triangles[j]) as f64;
+                let f_ba = f_ab * a.area / b.area;
+                if f_ab.max(f_ba) <= threshold as f64 {
+                    continue;
+                }
+                // The rays between points each in front of the other's plane (the factor counts only those
+                // parts; a ray to a point behind would go through the facet's own side of the body), each weighed
+                // by what the factor's integrand is between its two points, cos cos / r^2: the share seen then
+                // comes to the factor's own as the points grow many.
+                let (mut free, mut all) = (0.0f64, 0.0f64);
+                let weight = |p: [f64; 3], q: [f64; 3]| {
+                    let r = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let d2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                    let up = r[0] * a.normal[0] + r[1] * a.normal[1] + r[2] * a.normal[2];
+                    let down = -(r[0] * b.normal[0] + r[1] * b.normal[1] + r[2] * b.normal[2]);
+                    (up * down / (d2 * d2)).max(0.0)
+                };
+                // Four rays first, each between the middles of a quarter of each facet: where they all agree, the
+                // pair sees each other wholly or not at all, as nearly every pair does, and the rest are not
+                // traced. What hides less than about a quarter of a facet from the four is missed.
+                let skip = [i as u32, j as u32];
+                let want_probe = probe;
+                let probe: Vec<bool> = if !want_probe { Vec::new() } else { a.probe.iter().zip(&b.probe).filter(|(p, q)| b.ahead(**p) && a.ahead(**q)).map(|(p, q)| bvh.blocked(*p, *q, skip, 1e-9)).collect() };
+                let agreed = (want_probe && a.points.len() > 1 && probe.len() == a.probe.len()).then(|| probe.iter().all(|&h| h) || probe.iter().all(|&h| !h));
+                if agreed == Some(true) {
+                    all = 1.0;
+                    free = (!probe[0]) as u8 as f64;
+                } else {
+                    for p in a.points.iter().filter(|p| b.ahead(**p)) {
+                        for q in b.points.iter().filter(|q| a.ahead(**q)) {
+                            let w = weight(*p, *q);
+                            all += w;
+                            if !bvh.blocked(*p, *q, skip, 1e-9) {
+                                free += w;
+                            }
+                        }
+                    }
+                }
+                if !(all > 0.0) {
+                    // Each sees only a sliver of the other: one ray between the middles of the parts in front.
+                    if let (Some(p), Some(q)) = (a.front_middle(b), b.front_middle(a)) {
+                        all = 1.0;
+                        free = (!bvh.blocked(p, q, [i as u32, j as u32], 1e-9)) as u8 as f64;
+                    }
+                }
+                let seen = if all > 0.0 { free / all } else { 0.0 };
+                if seen > 0.0 {
+                    row.push((j as u32, (f_ab * seen) as Float, (f_ba * seen) as Float));
+                }
+            }
+            row
+        });
+        // Rows from the pairs: row i holds its own (j > i) and those of the rows before it (j < i).
+        let mut count = vec![0usize; n];
+        for (i, row) in pairs.iter().enumerate() {
+            for &(j, f_ij, f_ji) in row {
+                count[i] += (f_ij > threshold) as usize;
+                count[j as usize] += (f_ji > threshold) as usize;
+            }
+        }
+        let mut start = vec![0usize; n + 1];
+        for i in 0..n {
+            start[i + 1] = start[i] + count[i];
+        }
+        let mut fill = start.clone();
+        let (mut column, mut value) = (vec![0u32; start[n]], vec![0.0 as Float; start[n]]);
+        for (i, row) in pairs.iter().enumerate() {
+            for &(j, f_ij, f_ji) in row {
+                if f_ij > threshold {
+                    column[fill[i]] = j;
+                    value[fill[i]] = f_ij;
+                    fill[i] += 1;
+                }
+                if f_ji > threshold {
+                    let k = j as usize;
+                    column[fill[k]] = i as u32;
+                    value[fill[k]] = f_ji;
+                    fill[k] += 1;
+                }
+            }
+        }
+        // In each row the columns before it came first, in order, then its own: already sorted.
+        Ok(Self { columns: n, start, column, value })
+    }
+
     pub fn rows(&self) -> usize {
         self.start.len() - 1
     }
@@ -125,12 +246,169 @@ impl ViewFactors {
         Ok(self.product(&wide).into_iter().map(|v| v as Float).collect())
     }
 
-    fn product(&self, x: &[f64]) -> Vec<f64> {
+    /// The columns `first..first + count`, numbered from 0: one body's block of a matrix over every body's facets.
+    pub fn block(&self, first: usize, count: usize) -> Result<Self> {
+        if first + count > self.columns {
+            bail!("columns {first} to {} of {}", first + count, self.columns);
+        }
+        let (mut start, mut column, mut value) = (vec![0], Vec::new(), Vec::new());
+        for w in self.start.windows(2) {
+            for k in w[0]..w[1] {
+                let c = self.column[k] as usize;
+                if c >= first && c < first + count {
+                    column.push((c - first) as u32);
+                    value.push(self.value[k]);
+                }
+            }
+            start.push(value.len());
+        }
+        Ok(Self { columns: count, start, column, value })
+    }
+
+    /// Side by side: the same rows, the columns of each in turn.
+    pub fn hstack(parts: &[&Self]) -> Result<Self> {
+        let Some(first) = parts.first() else {
+            bail!("nothing to put side by side");
+        };
+        let rows = first.rows();
+        if let Some(p) = parts.iter().find(|p| p.rows() != rows) {
+            bail!("side by side, {} rows and {rows}", p.rows());
+        }
+        let columns: usize = parts.iter().map(|p| p.columns).sum();
+        if columns > u32::MAX as usize {
+            bail!("{columns} columns");
+        }
+        let nonzeros = parts.iter().map(|p| p.nonzeros()).sum();
+        let (mut start, mut column, mut value) = (Vec::with_capacity(rows + 1), Vec::with_capacity(nonzeros), Vec::with_capacity(nonzeros));
+        start.push(0);
+        for r in 0..rows {
+            let mut offset = 0u32;
+            for p in parts {
+                for k in p.start[r]..p.start[r + 1] {
+                    column.push(p.column[k] + offset);
+                    value.push(p.value[k]);
+                }
+                offset += p.columns as u32;
+            }
+            start.push(value.len());
+        }
+        Ok(Self { columns, start, column, value })
+    }
+
+    /// One under the other: the rows of each in turn, the same columns.
+    pub fn vstack(parts: &[&Self]) -> Result<Self> {
+        let Some(first) = parts.first() else {
+            bail!("nothing to stack");
+        };
+        let columns = first.columns;
+        if let Some(p) = parts.iter().find(|p| p.columns != columns) {
+            bail!("stacked, {} columns and {columns}", p.columns);
+        }
+        let (mut start, mut column, mut value) = (vec![0], Vec::new(), Vec::new());
+        for p in parts {
+            let base = value.len();
+            start.extend(p.start[1..].iter().map(|s| s + base));
+            column.extend_from_slice(&p.column);
+            value.extend_from_slice(&p.value);
+        }
+        Ok(Self { columns, start, column, value })
+    }
+
+    /// `sum_j F_ij x_j` for every row in double precision, `x` one value a column.
+    pub(crate) fn product(&self, x: &[f64]) -> Vec<f64> {
         self.start
             .windows(2)
             .map(|w| (w[0]..w[1]).map(|k| self.value[k] as f64 * x[self.column[k] as usize]).sum())
             .collect()
     }
+}
+
+/// A triangle as `ViewFactors::visible` tests it: its plane, its area, its size, and the points its rays leave from.
+struct Facet {
+    corners: crate::rays::Triangle,
+    centre: [f64; 3],
+    normal: [f64; 3],
+    area: f64,
+    size: f64,
+    points: Vec<[f64; 3]>,
+    /// The middles of its four quarters, the rays tried first.
+    probe: Vec<[f64; 3]>,
+}
+
+impl Facet {
+    /// `level` times cut into four by its sides' middles, the centres of the pieces: 1, 4 or 16 points.
+    fn of(t: &crate::rays::Triangle, level: u32) -> Self {
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let (e1, e2) = (sub(t[1], t[0]), sub(t[2], t[0]));
+        let c = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let twice = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        let normal = if twice > 0.0 { c.map(|v| v / twice) } else { [0.0; 3] };
+        let quarters = |p: &crate::rays::Triangle| {
+            let mid = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|i| 0.5 * (a[i] + b[i]));
+            let (m01, m12, m20) = (mid(p[0], p[1]), mid(p[1], p[2]), mid(p[2], p[0]));
+            [[p[0], m01, m20], [m01, p[1], m12], [m20, m12, p[2]], [m01, m12, m20]]
+        };
+        let mut pieces = vec![*t];
+        for _ in 0..level {
+            pieces = pieces
+                .iter()
+                .flat_map(|p| {
+                    let mid = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|i| 0.5 * (a[i] + b[i]));
+                    let (m01, m12, m20) = (mid(p[0], p[1]), mid(p[1], p[2]), mid(p[2], p[0]));
+                    [[p[0], m01, m20], [m01, p[1], m12], [m20, m12, p[2]], [m01, m12, m20]]
+                })
+                .collect();
+        }
+        let centre_of = |p: &crate::rays::Triangle| [0, 1, 2].map(|i| (p[0][i] + p[1][i] + p[2][i]) / 3.0);
+        let size = [sub(t[1], t[0]), sub(t[2], t[1]), sub(t[0], t[2])].iter().map(|e| (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt()).fold(0.0, f64::max);
+        let probe = quarters(t).iter().map(centre_of).collect();
+        Self { corners: *t, centre: centre_of(t), normal, area: 0.5 * twice, size, points: pieces.iter().map(centre_of).collect(), probe }
+    }
+
+    /// Whether the point is in front of this facet's plane.
+    fn ahead(&self, p: [f64; 3]) -> bool {
+        let d = [p[0] - self.centre[0], p[1] - self.centre[1], p[2] - self.centre[2]];
+        d[0] * self.normal[0] + d[1] * self.normal[1] + d[2] * self.normal[2] > 1e-12 * self.size
+    }
+
+    /// The middle (the mean of its corners) of the part of this facet in front of `other`'s plane, if any.
+    fn front_middle(&self, other: &Facet) -> Option<[f64; 3]> {
+        let height = |p: [f64; 3]| (0..3).map(|i| (p[i] - other.centre[i]) * other.normal[i]).sum::<f64>();
+        let mut kept: Vec<[f64; 3]> = Vec::with_capacity(4);
+        for k in 0..3 {
+            let (p, q) = (self.corners[k], self.corners[(k + 1) % 3]);
+            let (hp, hq) = (height(p), height(q));
+            if hp > 0.0 {
+                kept.push(p);
+            }
+            if (hp > 0.0) != (hq > 0.0) {
+                let t = hp / (hp - hq);
+                kept.push([0, 1, 2].map(|i| p[i] + t * (q[i] - p[i])));
+            }
+        }
+        (!kept.is_empty()).then(|| [0, 1, 2].map(|i| kept.iter().map(|p| p[i]).sum::<f64>() / kept.len() as f64))
+    }
+
+    /// Whether some corner of `other` is in front of this one's plane.
+    fn faces(&self, other: &Facet) -> bool {
+        let reach = 1e-12 * self.size.max(other.size);
+        other.corners.iter().any(|p| {
+            let d = [p[0] - self.centre[0], p[1] - self.centre[1], p[2] - self.centre[2]];
+            d[0] * self.normal[0] + d[1] * self.normal[1] + d[2] * self.normal[2] > reach
+        })
+    }
+}
+
+/// `f` for each of `0..n`, on every core where there are threads to have.
+#[cfg(not(target_arch = "wasm32"))]
+fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    use rayon::prelude::*;
+    (0..n).into_par_iter().map(f).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn each<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
+    (0..n).map(f).collect()
 }
 
 /// How far the reflections are followed.
@@ -307,6 +585,23 @@ pub(crate) mod py {
         #[staticmethod]
         fn from_csr(data: &Bound<'_, PyAny>, indices: &Bound<'_, PyAny>, indptr: &Bound<'_, PyAny>, columns: usize) -> PyResult<Self> {
             let whole = |v: &Bound<'_, PyAny>, name: &str| -> PyResult<Vec<usize>> {
+                // NumPy's index arrays read directly; anything else through a list.
+                if let Ok(a) = v.extract::<numpy::PyReadonlyArray1<'_, i32>>() {
+                    if a.as_array().iter().all(|&i| i >= 0) {
+                        return Ok(a.as_array().iter().map(|&i| i as usize).collect());
+                    }
+                }
+                if let Ok(a) = v.extract::<numpy::PyReadonlyArray1<'_, i64>>() {
+                    if a.as_array().iter().all(|&i| i >= 0) {
+                        return Ok(a.as_array().iter().map(|&i| i as usize).collect());
+                    }
+                }
+                if let Ok(a) = v.extract::<numpy::PyReadonlyArray1<'_, u32>>() {
+                    return Ok(a.as_array().iter().map(|&i| i as usize).collect());
+                }
+                if let Ok(a) = v.extract::<numpy::PyReadonlyArray1<'_, u64>>() {
+                    return Ok(a.as_array().iter().map(|&i| i as usize).collect());
+                }
                 v.call_method0("tolist")
                     .and_then(|l| l.extract::<Vec<usize>>())
                     .or_else(|_| v.extract::<Vec<usize>>())
@@ -320,8 +615,35 @@ pub(crate) mod py {
 
         #[staticmethod]
         #[pyo3(signature = (matrix, threshold=1.0e-7))]
-        fn from_dense(matrix: PyReadonlyArray2<'_, Float>, threshold: Float) -> PyResult<Self> {
-            Ok(Self { inner: super::ViewFactors::from_dense(matrix.as_array(), threshold).map_err(value_error)? })
+        fn from_dense(matrix: &Bound<'_, PyAny>, threshold: Float) -> PyResult<Self> {
+            if let Ok(m) = matrix.extract::<PyReadonlyArray2<'_, Float>>() {
+                return Ok(Self { inner: super::ViewFactors::from_dense(m.as_array(), threshold).map_err(value_error)? });
+            }
+            // In another precision, or not an array: converted first.
+            let np = matrix.py().import("numpy")?;
+            let m = np.call_method1("ascontiguousarray", (matrix, numpy::dtype::<Float>(matrix.py())))?;
+            let m = m.extract::<PyReadonlyArray2<'_, Float>>()?;
+            Ok(Self { inner: super::ViewFactors::from_dense(m.as_array(), threshold).map_err(value_error)? })
+        }
+
+        /// Side by side: the same rows, the columns of each in turn.
+        #[staticmethod]
+        fn hstack(parts: Vec<PyRef<'_, ViewFactors>>) -> PyResult<Self> {
+            let parts: Vec<&super::ViewFactors> = parts.iter().map(|p| &p.inner).collect();
+            Ok(Self { inner: super::ViewFactors::hstack(&parts).map_err(value_error)? })
+        }
+
+        /// One under the other: the rows of each in turn, the same columns.
+        #[staticmethod]
+        fn vstack(parts: Vec<PyRef<'_, ViewFactors>>) -> PyResult<Self> {
+            let parts: Vec<&super::ViewFactors> = parts.iter().map(|p| &p.inner).collect();
+            Ok(Self { inner: super::ViewFactors::vstack(&parts).map_err(value_error)? })
+        }
+
+        /// The columns `first` to `first + count`, numbered from 0: one body's block of the factors over every
+        /// body's facets.
+        fn block(&self, first: usize, count: usize) -> PyResult<Self> {
+            Ok(Self { inner: self.inner.block(first, count).map_err(value_error)? })
         }
 
         #[staticmethod]
@@ -333,6 +655,25 @@ pub(crate) mod py {
             let corner = |i: usize, k: usize| crate::Vec3::new(t[[i, k, 0]], t[[i, k, 1]], t[[i, k, 2]]);
             let list: Vec<super::Triangle> = (0..t.dim().0).map(|i| [corner(i, 0), corner(i, 1), corner(i, 2)]).collect();
             Ok(Self { inner: super::ViewFactors::exact(&list) })
+        }
+
+        /// Between every pair of triangles that see each other, with what stands between them: the exact factor
+        /// times the share of the rays between `points` points on each (1, 4 or 16) that no other triangle
+        /// crosses. Give every body's triangles in one frame, `(n, 3, 3)`; factors at or under `threshold` are
+        /// left out. With `probe`, four rays between the middles of the facets' quarters first, the rest only
+        /// where they disagree: what hides less than about a quarter of a facet from all four is missed. The
+        /// CPU's twin of the GPU's hemicube.
+        #[staticmethod]
+        #[pyo3(signature = (triangles, points=4, threshold=1.0e-7, probe=true))]
+        fn visible(py: Python<'_>, triangles: PyReadonlyArray3<'_, Float>, points: usize, threshold: Float, probe: bool) -> PyResult<Self> {
+            let t = triangles.as_array();
+            if t.dim().1 != 3 || t.dim().2 != 3 {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!("triangles are an (n, 3, 3) array of vertices, got {:?}", t.dim())));
+            }
+            let corner = |i: usize, k: usize| crate::Vec3::new(t[[i, k, 0]], t[[i, k, 1]], t[[i, k, 2]]);
+            let list: Vec<super::Triangle> = (0..t.dim().0).map(|i| [corner(i, 0), corner(i, 1), corner(i, 2)]).collect();
+            let inner = py.detach(|| super::ViewFactors::visible(&list, points, threshold, probe)).map_err(value_error)?;
+            Ok(Self { inner })
         }
 
         /// `(rows, columns)`.
@@ -448,6 +789,106 @@ mod tests {
         (all, area)
     }
 
+    /// The twelve triangles of a box from `o` along `x`, `y` and `z`, facing in or out.
+    fn a_box(o: Vec3, x: Vec3, y: Vec3, z: Vec3, inward: bool) -> Vec<Triangle> {
+        let face = |origin: Vec3, e1: Vec3, e2: Vec3| {
+            if inward {
+                [[origin, origin + e1, origin + e1 + e2], [origin, origin + e1 + e2, origin + e2]]
+            } else {
+                [[origin, origin + e1 + e2, origin + e1], [origin, origin + e2, origin + e1 + e2]]
+            }
+        };
+        let faces = [face(o, x, y), face(o + z, y, x), face(o, z, x), face(o + y, x, z), face(o, y, z), face(o + x, z, y)];
+        faces.iter().flatten().copied().collect()
+    }
+
+    fn dense(vf: &ViewFactors) -> Vec<Vec<f64>> {
+        let (start, column, value) = vf.csr();
+        let mut m = vec![vec![0.0; vf.columns()]; vf.rows()];
+        for i in 0..vf.rows() {
+            for k in start[i]..start[i + 1] {
+                m[i][column[k] as usize] = value[k] as f64;
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn inside_a_closed_box_the_visible_factors_are_the_exact_ones() {
+        // Nothing stands between two walls of a box seen from inside: the rays change nothing.
+        let (tris, _) = closed_box();
+        let exact = dense(&ViewFactors::exact(&tris));
+        for points in [1, 4, 16] {
+            let seen = ViewFactors::visible(&tris, points, 0.0, true).unwrap();
+            let got = dense(&seen);
+            let worst = (0..tris.len()).flat_map(|i| (0..tris.len()).map(move |j| (i, j))).map(|(i, j)| (got[i][j] - exact[i][j]).abs()).fold(0.0, f64::max);
+            assert!(worst < 1e-6, "{points} points: {worst}");
+            assert!(seen.row_sums().iter().all(|s| (*s as f64 - 1.0).abs() < 1e-5));
+        }
+    }
+
+    #[test]
+    fn a_body_in_the_way_hides_what_is_behind_it() {
+        // A box inside a box, facing out: it hides parts of the outer walls from each other. Every facet still
+        // sends all it radiates to some facet: exactly from the inner box, which nothing hides from the walls; to
+        // the rays' sampling from the walls, partly hidden from each other.
+        let outer = a_box(Vec3::ZERO, Vec3::X * 4.0, Vec3::Y * 4.0, Vec3::Z * 4.0, true);
+        let inner = a_box(Vec3::splat(1.5), Vec3::X, Vec3::Y, Vec3::Z, false);
+        let all: Vec<Triangle> = outer.iter().chain(&inner).copied().collect();
+        let mut worst = Vec::new();
+        for points in [1, 4, 16] {
+            let vf = ViewFactors::visible(&all, points, 0.0, false).unwrap();
+            let sums = vf.row_sums();
+            let walls = sums[..12].iter().map(|s| (*s as f64 - 1.0).abs()).fold(0.0, f64::max);
+            let body = sums[12..].iter().map(|s| (*s as f64 - 1.0).abs()).fold(0.0, f64::max);
+            assert!(body < 1e-5, "{points} points: the inner box's rows {body} from 1");
+            if measured() {
+                println!("{points:2} points a triangle: the walls' rows within {walls:.4} of 1");
+            }
+            worst.push(walls);
+        }
+        assert!(worst[2] < 0.012 && worst[2] < worst[1] && worst[1] < worst[0], "{worst:?}");
+        // With the four rays tried first, a facet this large against the box hidden in part by it is sometimes
+        // taken as wholly seen: a few per cent here, where a facet is 8 m2 and the box 1 m wide.
+        let probed = ViewFactors::visible(&all, 16, 0.0, true).unwrap().row_sums();
+        let off = probed[..12].iter().map(|s| (*s as f64 - 1.0).abs()).fold(0.0, f64::max);
+        if measured() {
+            println!("16 points, the four rays tried first: the walls' rows within {off:.4} of 1");
+        }
+        assert!(off < 0.05, "{off}");
+        // The floor sees less of the ceiling with the box between them, and that much more of the box.
+        let alone = dense(&ViewFactors::visible(&outer, 16, 0.0, false).unwrap());
+        let hidden = dense(&ViewFactors::visible(&all, 16, 0.0, false).unwrap());
+        let (before, after) = (alone[0][2] + alone[0][3], hidden[0][2] + hidden[0][3]);
+        if measured() {
+            println!("the floor's first triangle sees {before:.4} of the ceiling alone, {after:.4} with the box between");
+        }
+        assert!(after < 0.95 * before, "{before} then {after}");
+    }
+
+    #[test]
+    fn nothing_is_seen_through_a_wall() {
+        // Two squares facing each other, a wider wall between them.
+        let square = |z: f64, up: bool| {
+            let (a, b, c, d) = (Vec3::new(0.0, 0.0, z as Float), Vec3::new(1.0, 0.0, z as Float), Vec3::new(1.0, 1.0, z as Float), Vec3::new(0.0, 1.0, z as Float));
+            if up { vec![[a, b, c], [a, c, d]] } else { vec![[a, c, b], [a, d, c]] }
+        };
+        let wall = vec![
+            [Vec3::new(-2.0, -2.0, 0.5), Vec3::new(3.0, -2.0, 0.5), Vec3::new(3.0, 3.0, 0.5)],
+            [Vec3::new(-2.0, -2.0, 0.5), Vec3::new(3.0, 3.0, 0.5), Vec3::new(-2.0, 3.0, 0.5)],
+        ];
+        let open: Vec<Triangle> = square(0.0, true).into_iter().chain(square(1.0, false)).collect();
+        let shut: Vec<Triangle> = open.iter().copied().chain(wall).collect();
+        let seen = dense(&ViewFactors::visible(&open, 4, 0.0, true).unwrap());
+        assert!(seen[0][2] + seen[0][3] > 0.1);
+        let none = dense(&ViewFactors::visible(&shut, 4, 0.0, true).unwrap());
+        for i in 0..2 {
+            for j in 2..4 {
+                assert_eq!(none[i][j], 0.0, "{i} sees {j} through the wall");
+            }
+        }
+    }
+
     #[test]
     fn two_facets_have_their_closed_form() {
         // two facets that see each other and nothing else: a 2 by 2 system
@@ -532,7 +973,7 @@ mod tests {
         let mut sun = vec![0.0; n];
         sun[0] = 900.0;
         sun[5] = 300.0;
-        for a in [0.1_f32, 0.6, 0.95] {
+        for a in [0.1 as Float, 0.6, 0.95] {
             let albedo = vec![a; n];
             let got = absorbed(&factors, &albedo, &vec![0.9; n], Some(&sun), None, Bounces { most: 0, tolerance: 1.0e-10 }).unwrap();
             let entered: f64 = (0..n).map(|i| area[i] * sun[i] as f64).sum();

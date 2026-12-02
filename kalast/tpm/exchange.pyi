@@ -4,6 +4,7 @@
 
 import numpy  # noqa: F401
 import os  # noqa: F401
+from typing import Sequence
 
 class ViewFactors:
     """View factors between facets, kept sparse: row `i`, column `j` is the
@@ -26,7 +27,30 @@ class ViewFactors:
     def from_dense(matrix: object, threshold: float = ...) -> ViewFactors:
         ...
     @staticmethod
+    def hstack(parts: Sequence[object]) -> ViewFactors:
+        """Side by side: the same rows, the columns of each in turn."""
+        ...
+    @staticmethod
+    def vstack(parts: Sequence[object]) -> ViewFactors:
+        """One under the other: the rows of each in turn, the same columns."""
+        ...
+    def block(self, first: int, count: int) -> ViewFactors:
+        """The columns `first` to `first + count`, numbered from 0: one body's block of the factors over every
+        body's facets.
+        """
+        ...
+    @staticmethod
     def exact(triangles: object) -> ViewFactors:
+        ...
+    @staticmethod
+    def visible(triangles: object, points: int = ..., threshold: float = ..., probe: bool = ...) -> ViewFactors:
+        """Between every pair of triangles that see each other, with what stands between them: the exact factor
+        times the share of the rays between `points` points on each (1, 4 or 16) that no other triangle
+        crosses. Give every body's triangles in one frame, `(n, 3, 3)`; factors at or under `threshold` are
+        left out. With `probe`, four rays between the middles of the facets' quarters first, the rest only
+        where they disagree: what hides less than about a quarter of a facet from all four is missed. The
+        CPU's twin of the GPU's hemicube.
+        """
         ...
     shape: tuple[int, int]
     """`(rows, columns)`."""

@@ -23,18 +23,35 @@ everywhere on it. That is not uniformly true -- Dimorphos reaches 0.35 in a
 genuine concavity, where a second bounce would be a ~30 % correction to a term
 that is itself small. Recorded rather than hidden: the deep concavities are
 the places this approximation is weakest.
+
+The numbers are the Rust core's: the rows are `kalast._rs.tpm.exchange.ViewFactors`,
+the products, the reflections and the pairing with a proxy
+`kalast._rs.tpm.heating`, in double precision as before; `ViewFactors.matrix`
+still gives a `scipy.sparse.csr_matrix`, made on request. The exchange between
+every facet of every body, with the reflections followed to convergence, is
+`kalast.tpm.exchange.absorbed`, and `GpuExchange` on the GPU.
 """
 
 import numpy
-from scipy import sparse
 
-from kalast.util import STEFAN_BOLTZMANN
+from kalast._rs.tpm import exchange as _exchange
+from kalast._rs.tpm import heating as _heating
 
 # Values below this are dropped when compressing. Measured on Didymos: at
 # 1e-7 the row sums are preserved to every digit and the nonzero count does
 # not move, while 1e-6 already costs 1.5 % of the mean row sum. The GPU
 # accumulator is fixed point, so exact zeros are exact.
 THRESHOLD = 1.0e-7
+
+
+def _rows(matrix):
+    """`matrix` as the core's view factors: those already, `ViewFactors`' own, or a `scipy.sparse` matrix."""
+    if isinstance(matrix, _exchange.ViewFactors):
+        return matrix
+    if isinstance(matrix, ViewFactors):
+        return matrix._rs
+    m = matrix.tocsr()
+    return _exchange.ViewFactors.from_csr(m.data, m.indices, m.indptr, int(m.shape[1]))
 
 
 class ViewFactors:
@@ -47,9 +64,24 @@ class ViewFactors:
     """
 
     def __init__(self, matrix, offsets, n_facets):
-        self.matrix = matrix.tocsr()
+        self._rs = _rows(matrix)
         self.offsets = numpy.asarray(offsets, dtype=numpy.int64)
         self.n_facets = numpy.asarray(n_facets, dtype=numpy.int64)
+
+    @property
+    def matrix(self):
+        """The rows as a `scipy.sparse.csr_matrix`, made on request."""
+        from scipy import sparse
+
+        data, indices, indptr = self._rs.csr()
+        return sparse.csr_matrix(
+            (data, indices.astype(numpy.int64), indptr.astype(numpy.int64)),
+            shape=self._rs.shape,
+        )
+
+    @property
+    def shape(self):
+        return self._rs.shape
 
     @property
     def n_bodies(self):
@@ -57,20 +89,19 @@ class ViewFactors:
 
     @property
     def nnz(self):
-        return self.matrix.nnz
+        return self._rs.nnz
 
     def block(self, body):
-        """The columns belonging to `body`, as its own sparse matrix."""
-        lo = int(self.offsets[body])
-        return self.matrix[:, lo:lo + int(self.n_facets[body])]
+        """The columns belonging to `body`, as their own view factors."""
+        return self._rs.block(int(self.offsets[body]), int(self.n_facets[body]))
 
     def row_sums(self, body=None):
-        m = self.matrix if body is None else self.block(body)
-        return numpy.asarray(m.sum(axis=1)).ravel()
+        m = self._rs if body is None else self.block(body)
+        return m.row_sums()
 
     def dot(self, values):
         """Multiply by a vector laid out over the shared column space."""
-        return self.matrix.dot(numpy.asarray(values, dtype=numpy.float64))
+        return _heating.dot(self._rs, values)
 
     def stack(self, per_body):
         """Concatenate one array per body into the shared column layout.
@@ -79,7 +110,7 @@ class ViewFactors:
         quantity the matvec needs -- emitted flux, reflected sunlight -- has to
         be laid back out in the order the columns are in.
         """
-        out = numpy.zeros(self.matrix.shape[1], dtype=numpy.float64)
+        out = numpy.zeros(self._rs.shape[1], dtype=numpy.float64)
         for b, v in enumerate(per_body):
             if v is None:
                 continue
@@ -88,20 +119,24 @@ class ViewFactors:
         return out
 
     def save(self, path):
-        m = self.matrix.tocsr()
+        data, indices, indptr = self._rs.csr()
+        # The index type scipy would choose, so the file is what it always was.
+        wide = max(len(data), self._rs.shape[1]) >= 2**31
+        index = numpy.int64 if wide else numpy.int32
         numpy.savez_compressed(
-            str(path), data=m.data, indices=m.indices, indptr=m.indptr,
-            shape=numpy.asarray(m.shape), offsets=self.offsets,
-            n_facets=self.n_facets,
+            str(path), data=data, indices=indices.astype(index),
+            indptr=indptr.astype(index), shape=numpy.asarray(self._rs.shape),
+            offsets=self.offsets, n_facets=self.n_facets,
         )
 
     @classmethod
     def load(cls, path):
         z = numpy.load(str(path))
-        m = sparse.csr_matrix(
-            (z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"])
-        )
-        return cls(m, z["offsets"], z["n_facets"])
+        shape = tuple(int(v) for v in z["shape"])
+        rows = _exchange.ViewFactors.from_csr(z["data"], z["indices"], z["indptr"], shape[1])
+        if tuple(rows.shape) != shape:
+            raise ValueError(f"{path}: rows {tuple(rows.shape)} against the shape saved, {shape}")
+        return cls(rows, z["offsets"], z["n_facets"])
 
 
 class ViewFactorBuilder:
@@ -179,13 +214,16 @@ class ViewFactorBuilder:
         edges = numpy.append(self._offsets, dense.shape[1])
         self._n_facets = numpy.diff(edges).astype(numpy.int64)
 
-        dense[dense < self.threshold] = 0.0
-        self._parts.append(sparse.csr_matrix(dense))
+        # Kept, as always: the factors at the threshold and above, compared in
+        # single precision as the hemicube gives them. `from_dense` keeps what
+        # is above the value it is given, so it is given the one just under.
+        under = float(numpy.nextafter(numpy.float32(self.threshold), numpy.float32(0.0)))
+        self._parts.append(_exchange.ViewFactors.from_dense(dense, under))
         self._at = hi
 
         if self._at >= len(self.facets):
             self.result = ViewFactors(
-                sparse.vstack(self._parts, format="csr"),
+                _exchange.ViewFactors.vstack(self._parts),
                 self._offsets, self._n_facets,
             )
             self._parts = []
@@ -207,9 +245,12 @@ def delta_t_estimate(flux, temperature, emissivity):
     roughly a factor of two, which is the right direction for a screening
     test.
     """
-    t = numpy.asarray(temperature, dtype=numpy.float64)
-    denom = 4.0 * emissivity * STEFAN_BOLTZMANN * numpy.maximum(t, 1.0) ** 3
-    return numpy.asarray(flux, dtype=numpy.float64) / denom
+    f, t, e = numpy.broadcast_arrays(
+        numpy.asarray(flux, dtype=numpy.float64),
+        numpy.asarray(temperature, dtype=numpy.float64),
+        numpy.asarray(emissivity, dtype=numpy.float64),
+    )
+    return _heating.delta_t_estimate(f.ravel(), t.ravel(), e.ravel()).reshape(f.shape)[()]
 
 
 def pathological_facets(vf, body, threshold=0.5):
@@ -231,8 +272,11 @@ def pathological_facets(vf, body, threshold=0.5):
 
 def emitted(temperature, emissivity):
     """Thermal exitance `eps sigma T^4` per facet, W/m2."""
-    t = numpy.asarray(temperature, dtype=numpy.float64)
-    return emissivity * STEFAN_BOLTZMANN * t * t * t * t
+    t, e = numpy.broadcast_arrays(
+        numpy.asarray(temperature, dtype=numpy.float64),
+        numpy.asarray(emissivity, dtype=numpy.float64),
+    )
+    return _heating.emitted(t.ravel(), e.ravel()).reshape(t.shape)[()]
 
 
 def radiosity(matrix, source, reflectivity, bounces):
@@ -252,11 +296,7 @@ def radiosity(matrix, source, reflectivity, bounces):
     to 0.1 %; on Dimorphos the worst genuine concavity reaches 0.35, where the
     ratio is ~0.31 and five bounces leave 0.3 %.
     """
-    source = numpy.asarray(source, dtype=numpy.float64)
-    j = source
-    for _ in range(max(int(bounces), 1) - 1):
-        j = source + reflectivity * matrix.dot(j)
-    return j
+    return _heating.radiosity(_rows(matrix), source, reflectivity, int(bounces))
 
 
 def absorbed(vf, emitted_all, reflected_all, emissivity, albedo, bounces=1,
@@ -277,31 +317,12 @@ def absorbed(vf, emitted_all, reflected_all, emissivity, albedo, bounces=1,
     `1 - albedo`, since at these wavelengths Kirchhoff's law makes absorptivity
     and emissivity the same number, and the visible albedo is not it.
     """
-    q = numpy.zeros(vf.matrix.shape[0], dtype=numpy.float64)
-
-    def scattered(values, reflectivity):
-        """Inflate the body's own columns by the bounces it traps itself."""
-        if bounces <= 1:
-            return values
-        if body is None:
-            raise ValueError("bounces > 1 needs `body` -- multiple scattering "
-                             "is solved on that body's square self block")
+    own = None
+    if body is not None:
         lo = int(vf.offsets[body])
-        hi = lo + int(vf.n_facets[body])
-        if vf.matrix.shape[0] != hi - lo:
-            raise ValueError("bounces > 1 needs one row per facet of `body`")
-        out = numpy.array(values, dtype=numpy.float64, copy=True)
-        out[lo:hi] = radiosity(vf.block(body), values[lo:hi],
-                               reflectivity, bounces)
-        return out
-
-    if emitted_all is not None:
-        # A grey surface reflects 1 - eps of the thermal IR landing on it, so
-        # that is the reflectivity carrying the series.
-        q += emissivity * vf.dot(scattered(emitted_all, 1.0 - emissivity))
-    if reflected_all is not None:
-        q += (1.0 - albedo) * vf.dot(scattered(reflected_all, albedo))
-    return q
+        own = (lo, lo + int(vf.n_facets[body]))
+    return _heating.absorbed_rows(_rows(vf), emitted_all, reflected_all, emissivity, albedo,
+                             bounces=int(bounces), own=own)
 
 
 class FacetMap:
@@ -326,25 +347,19 @@ class FacetMap:
     """
 
     def __init__(self, positions, proxy_positions):
-        from scipy.spatial import cKDTree
-
+        here = numpy.ascontiguousarray(numpy.asarray(positions, dtype=numpy.float64).reshape(-1, 3))
+        there = numpy.ascontiguousarray(numpy.asarray(proxy_positions, dtype=numpy.float64).reshape(-1, 3))
+        self._rs = _heating.FacetMap(here, there)
         self.n_proxy = len(proxy_positions)
-        _, self.index = cKDTree(numpy.asarray(proxy_positions)).query(
-            numpy.asarray(positions), k=1
-        )
-        self.index = numpy.asarray(self.index, dtype=numpy.int64)
+        self.index = self._rs.index
 
     def aggregate(self, values, areas):
         """Area-weighted mean of `values` over the facets behind each proxy."""
-        v = numpy.asarray(values, dtype=numpy.float64)
-        a = numpy.asarray(areas, dtype=numpy.float64)
-        num = numpy.bincount(self.index, weights=v * a, minlength=self.n_proxy)
-        den = numpy.bincount(self.index, weights=a, minlength=self.n_proxy)
-        return numpy.divide(num, den, out=numpy.zeros_like(num), where=den > 0)
+        return self._rs.aggregate(values, areas)
 
     def counts(self):
         """Real facets behind each proxy facet, for checking the pairing."""
-        return numpy.bincount(self.index, minlength=self.n_proxy)
+        return self._rs.counts()
 
 
 def synodic_period(spin_periods):
@@ -370,11 +385,7 @@ def synodic_period(spin_periods):
     period, so it is a real wobble, Dimorphos's post-DART libration being the
     obvious candidate.
     """
-    a, b = float(spin_periods[0]), float(spin_periods[1])
-    d = abs(1.0 / a - 1.0 / b)
-    if d <= 0:
-        raise ValueError("the two periods are identical: no synodic beat")
-    return 1.0 / d
+    return _heating.synodic_period(float(spin_periods[0]), float(spin_periods[1]))
 
 
 class SynodicTable:
@@ -465,7 +476,7 @@ class SynodicTable:
         blocks[me] = self.self_blocks[name]
         blocks[1 - me] = mutual
         return ViewFactors(
-            sparse.hstack(blocks, format="csr"),
+            _exchange.ViewFactors.hstack(blocks),
             self._offsets[name],
             self._n_facets[name],
         )

@@ -5,10 +5,14 @@ grid, because those coefficients are constant across a run and recomputing
 them every timestep would dominate the cost. These functions build them once,
 and answer the questions that otherwise get derived by hand and got wrong:
 what the stable timestep is, and how well a grid resolves the thermal wave.
+
+The numbers are the Rust core's (`kalast._rs.tpm.nodes`): this module keeps
+the names scripts call.
 """
 
 import numpy
 
+from kalast._rs.tpm import nodes as _nodes
 from kalast.tpm import properties as _properties
 
 
@@ -19,9 +23,8 @@ def uniform_coefficients(z, dt):
     equal-spacing second difference. Use `nonuniform_coefficients` otherwise;
     see the warning there.
     """
-    z = numpy.asarray(z, dtype=numpy.float64)
-    dz = numpy.diff(z)
-    return (dt / (dz[:-1] * dz[:-1])).astype(numpy.float32)
+    z = numpy.ascontiguousarray(z, dtype=numpy.float64)
+    return _nodes.uniform_coefficients(z, float(dt)).astype(numpy.float32)
 
 
 def nonuniform_coefficients(z, dt):
@@ -43,14 +46,8 @@ def nonuniform_coefficients(z, dt):
     stencil on a uniform grid errs by 0.3 K. See
     `examples/analytical/sinusoidal.py`.
     """
-    z = numpy.asarray(z, dtype=numpy.float64)
-    dz = numpy.diff(z)
-    h_lo = dz[:-1]
-    h_hi = dz[1:]
-    total = h_lo + h_hi
-
-    coef_lo = 2.0 * dt / (h_lo * total)
-    coef_hi = 2.0 * dt / (h_hi * total)
+    z = numpy.ascontiguousarray(z, dtype=numpy.float64)
+    coef_lo, coef_hi = _nodes.coefficients(z, float(dt))
     return coef_lo.astype(numpy.float32), coef_hi.astype(numpy.float32)
 
 
@@ -62,9 +59,8 @@ def nonuniform_max_dt(z, diffusivity, s=0.5):
     limit, so a grid with one thin surface layer costs the whole run a small
     timestep -- that trade is the reason to check this before starting.
     """
-    z = numpy.asarray(z, dtype=numpy.float64)
-    dz = numpy.diff(z)
-    return float(s * numpy.min(dz[:-1] * dz[1:]) / diffusivity)
+    z = numpy.ascontiguousarray(z, dtype=numpy.float64)
+    return float(_nodes.max_dt(z, float(diffusivity), float(s)))
 
 
 def resolution_report(z, diffusivity, period, label=""):
@@ -121,20 +117,8 @@ def step_surface_newton(temperature, flux, se, conductivity, twodz,
     of Python and FFI overhead against a few flops of actual work, so at 10k
     facets the loop dominates everything else in the timestep.
     """
-    t = temperature[:, 0].copy()
-    t1 = temperature[:, 1]
-    t2 = temperature[:, 2]
-
-    for _ in range(max_iter):
-        se_t3 = se * t * t * t
-        fn = flux - se_t3 * t + conductivity * (-3.0 * t + 4.0 * t1 - t2) / twodz
-        dfn = -4.0 * se_t3 - 3.0 * conductivity / twodz
-        delta = fn / dfn
-        t -= delta
-        if numpy.abs(delta).max() < threshold:
-            break
-
-    temperature[:, 0] = t
+    _nodes.surface_newton(temperature, flux, se, conductivity, float(twodz),
+                          max_iter=int(max_iter), threshold=float(threshold))
     return temperature
 
 
@@ -146,20 +130,10 @@ def step_conduction(temperature, diffusivity, coefficients):
     stencil, so the caller does not branch. The base node is held at zero
     gradient.
     """
-    d = numpy.asarray(diffusivity)
-    d_mid = d[1:-1] if d.ndim else d
-
-    lo = temperature[:, :-2]
-    mid = temperature[:, 1:-1]
-    hi = temperature[:, 2:]
-
     if len(coefficients) == 1:
-        mid += d_mid * coefficients[0] * (lo - 2.0 * mid + hi)
+        _nodes.conduction_step(temperature, diffusivity, coefficients[0])
     else:
-        coef_lo, coef_hi = coefficients
-        mid += d_mid * (coef_lo * (lo - mid) + coef_hi * (hi - mid))
-
-    temperature[:, -1] = temperature[:, -2]
+        _nodes.conduction_step(temperature, diffusivity, coefficients[0], coefficients[1])
     return temperature
 
 

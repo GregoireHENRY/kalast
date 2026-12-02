@@ -34,7 +34,7 @@ fn main() {
     while app.is_running() {
         let it = app.simulation.borrow().state.iteration;
 
-        let a = it as f32 * 0.005;
+        let a = it as kalast::Float * 0.005;
         app.simulation.borrow_mut().sun.pos = Vec3::new(0.0, 20.0 * a.sin(), 20.0 * a.cos());
 
         app.step();

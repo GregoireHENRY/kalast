@@ -52,6 +52,19 @@ pub struct GpuExchange {
     bounce: wgpu::ComputePipeline,
     absorb: wgpu::ComputePipeline,
     dispatch: (u32, u32),
+    /// Two a facet, albedo and emissivity, as the passes read them.
+    props: wgpu::Buffer,
+    gather: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+    /// What a body without craters binds where the craters' incoming light would be.
+    nowhere: wgpu::Buffer,
+}
+
+/// A body as `GpuExchange::exchange` takes it: its stepper, its facets the next ones of the exchange's, and its
+/// craters, if it has them, to be given what other facets send.
+pub struct Body<'a> {
+    pub stepper: &'a mut super::gpu_stepper::GpuStepper,
+    pub craters: Option<&'a mut super::gpu_craters::GpuCraterColumns>,
 }
 
 impl GpuExchange {
@@ -164,6 +177,20 @@ impl GpuExchange {
             label: Some("tpm exchange"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/tpm_exchange.wgsl").into()),
         });
+        let io = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tpm exchange io"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/tpm_exchange_io.wgsl").into()),
+        });
+        let io_pipeline = |entry_point: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: None,
+                module: &io,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tpm exchange"),
             bind_group_layouts: &[Some(&layout)],
@@ -179,6 +206,8 @@ impl GpuExchange {
                 cache: None,
             })
         };
+        let nowhere = stored("tpm exchange nowhere", bytemuck::cast_slice(&[0.0f32; 2]));
+        let (gather, scatter) = (io_pipeline("gather"), io_pipeline("scatter"));
         Ok(Self {
             source: pipeline("source"),
             bounce: pipeline("bounce"),
@@ -193,7 +222,100 @@ impl GpuExchange {
             readback,
             binds,
             dispatch: (gx, gy),
+            gather,
+            scatter,
+            nowhere,
+            props: props_buf,
         })
+    }
+
+    /// The exchange inside the GPU's stepping loop, nothing crossing to the host: each body's sunlight (what its
+    /// stepper's `insolate` wrote, over `1 - A`) and surface temperatures gathered into the exchange, the
+    /// reflections followed as `absorbed` follows them, and what each facet absorbs added to its stepper's flux,
+    /// for `step_flux`; a body's craters are given it as what other facets send. `bodies` in the order of the
+    /// exchange's facets, all on its context.
+    pub fn exchange(&self, bodies: &mut [Body<'_>], bounces: Bounces) -> Result<()> {
+        let total: usize = bodies.iter().map(|b| b.stepper.dim().1).sum();
+        if total != self.facets() {
+            bail!("{total} facets in the bodies for an exchange between {}", self.facets());
+        }
+        for b in bodies.iter() {
+            if !Arc::ptr_eq(b.stepper.context(), &self.ctx) || b.craters.as_ref().is_some_and(|c| !Arc::ptr_eq(c.context(), &self.ctx)) {
+                bail!("a body's stepper or craters on another GPU context: build them all on one");
+            }
+            if let Some(c) = &b.craters
+                && c.craters().facets() != b.stepper.dim().1
+            {
+                bail!("craters of {} facets for a body of {}", c.craters().facets(), b.stepper.dim().1);
+            }
+            // The sunlight falling on a facet is taken back from what it absorbs, over `1 - A`: one albedo a facet.
+            if b.stepper.albedo_law() != [0.0, 0.0] {
+                bail!(
+                    "a body's albedo changes with the angle of incidence (albedo_incidence): the exchange inside the GPU's \
+                     loop reads each facet's sunlight from what it absorbs over 1 - A, one albedo a facet. Leave the law \
+                     out, or give the exchange the sunlight from the host (absorbed)"
+                );
+            }
+        }
+        let passes = self.passes(bounces)?;
+        let device = &self.ctx.device;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm exchange in the loop") });
+        let mut offset = 0u32;
+        let mut ios = Vec::with_capacity(bodies.len());
+        for b in bodies.iter_mut() {
+            let (layers, n) = b.stepper.dim();
+            let (gx, gy, stride) = Context::dispatch_2d(n as u64);
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tpm exchange io"),
+                contents: bytemuck::cast_slice(&[offset, n as u32, layers as u32, stride, b.craters.is_some() as u32, 0, 0, 0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let gather = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tpm exchange gather"),
+                layout: &self.gather.get_bind_group_layout(0),
+                entries: &[whole(0, &params), whole(1, &self.props), whole(2, b.stepper.flux_buffer()), whole(3, b.stepper.temperatures_buffer()), whole(4, &self.given)],
+            });
+            let incoming = match b.craters.as_mut() {
+                Some(c) => c.incoming_from_the_gpu().clone(),
+                None => self.nowhere.clone(),
+            };
+            let scatter = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tpm exchange scatter"),
+                layout: &self.scatter.get_bind_group_layout(0),
+                entries: &[whole(0, &params), whole(5, &self.out), whole(6, b.stepper.flux_buffer()), whole(7, &incoming)],
+            });
+            ios.push((gather, scatter, (gx, gy)));
+            offset += n as u32;
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm exchange in the loop"), timestamp_writes: None });
+            pass.set_pipeline(&self.gather);
+            for (gather, _, (gx, gy)) in &ios {
+                pass.set_bind_group(0, Some(gather), &[]);
+                pass.dispatch_workgroups(*gx, *gy, 1);
+            }
+            let mut turn = 0;
+            pass.set_pipeline(&self.source);
+            pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
+            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+            pass.set_pipeline(&self.bounce);
+            for _ in 1..passes {
+                turn = 1 - turn;
+                pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
+                pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+            }
+            turn = 1 - turn;
+            pass.set_pipeline(&self.absorb);
+            pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
+            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+            pass.set_pipeline(&self.scatter);
+            for (_, scatter, (gx, gy)) in &ios {
+                pass.set_bind_group(0, Some(scatter), &[]);
+                pass.dispatch_workgroups(*gx, *gy, 1);
+            }
+        }
+        self.ctx.queue.submit([encoder.finish()]);
+        Ok(())
     }
 
     /// The facets.
@@ -322,6 +444,106 @@ mod tests {
     fn apart(a: &[Float], b: &[Float]) -> f64 {
         let scale = b.iter().fold(0.0_f64, |m, &v| m.max(v.abs() as f64)).max(1.0e-30);
         a.iter().zip(b).fold(0.0_f64, |m, (&x, &y)| m.max((x as f64 - y as f64).abs())) / scale
+    }
+
+    #[test]
+    fn the_exchange_in_the_gpu_s_loop_is_the_hosts() {
+        // Two plates facing each other, one in the sunlight, the other facing away: what warms the second is the
+        // first's scattered sunlight and heat. Stepped on the GPU without a readback, and on the host as a script
+        // would, insolation, exchange and step one after another.
+        use super::super::core::{Newton, columns};
+        use super::super::gpu_stepper::GpuStepper;
+        use super::super::properties::Properties;
+        use super::super::stepper::{Scheme, Stepper, Surface};
+        let Some(ctx) = device() else { return };
+        let plate = |z: Float, up: bool| -> Vec<[Vec3; 3]> {
+            let mut out = Vec::new();
+            for i in 0..3 {
+                for j in 0..3 {
+                    let (x, y) = (i as Float * 0.5 - 0.75, j as Float * 0.5 - 0.75);
+                    let (a, b, c, d) = (Vec3::new(x, y, z), Vec3::new(x + 0.5, y, z), Vec3::new(x + 0.5, y + 0.5, z), Vec3::new(x, y + 0.5, z));
+                    if up { out.extend([[a, b, c], [a, c, d]]) } else { out.extend([[a, c, b], [a, d, c]]) }
+                }
+            }
+            out
+        };
+        let (lower, upper) = (plate(0.0, true), plate(1.0, false));
+        let all: Vec<[Vec3; 3]> = lower.iter().chain(&upper).copied().collect();
+        let factors = ViewFactors::exact(&all);
+        let n = all.len();
+        let prop = Properties { albedo: 0.3, emissivity: 0.8, density: 1500.0, heat_capacity: 600.0, thermal_inertia: 50.0, conductivity: 50.0 * 50.0 / 9e5, diffusivity: 50.0 * 50.0 / 9e5 / 9e5, ..Default::default() };
+        let (albedo, emissivity) = (vec![prop.albedo; n], vec![prop.emissivity; n]);
+        let (layers, dz, dt, steps) = (20, 0.002 as Float, 60.0 as Float, 200);
+        let gpu_ex = GpuExchange::new(ctx.clone(), &factors, &albedo, &emissivity).unwrap();
+        let newton = Newton { threshold: 1e-4, iterations: 30 };
+        let mut gpu: Vec<GpuStepper> = [lower.len(), upper.len()].iter().map(|&m| GpuStepper::new(ctx.clone(), layers, m, dz, &prop, Scheme::CrankNicolson, newton).unwrap()).collect();
+        let mut cpu: Vec<(Stepper, ndarray::Array2<Float>)> = [lower.len(), upper.len()]
+            .iter()
+            .map(|&m| {
+                let mut s = Stepper::new(Scheme::CrankNicolson);
+                s.newton = newton;
+                (s, columns(layers, m, 150.0))
+            })
+            .collect();
+        let centres_normals = |tris: &[[Vec3; 3]]| -> (Vec<f32>, Vec<f32>) {
+            let c: Vec<f32> = tris.iter().flat_map(|t| ((t[0] + t[1] + t[2]) / 3.0).to_array()).map(|v| v as f32).collect();
+            let nn: Vec<f32> = tris.iter().flat_map(|t| (t[1] - t[0]).cross(t[2] - t[0]).normalize().to_array()).map(|v| v as f32).collect();
+            (c, nn)
+        };
+        for (g, tris) in gpu.iter_mut().zip([&lower, &upper]) {
+            let (c, nn) = centres_normals(tris);
+            g.set_geometry(&c, &nn).unwrap();
+            g.upload(columns(layers, tris.len(), 150.0).view()).unwrap();
+        }
+        let au = 1.495978707e11f32;
+        let sun = [0.2 * au, 0.1 * au, au];
+        for _ in 0..steps {
+            // On the GPU: nothing read back.
+            for g in gpu.iter_mut() {
+                g.insolate(sun, au).unwrap();
+            }
+            {
+                let (a, b) = gpu.split_at_mut(1);
+                let mut bodies = [Body { stepper: &mut a[0], craters: None }, Body { stepper: &mut b[0], craters: None }];
+                gpu_ex.exchange(&mut bodies, Bounces::default()).unwrap();
+            }
+            for g in gpu.iter_mut() {
+                g.step_flux(dt).unwrap();
+            }
+            // On the host.
+            let mut incident = Vec::with_capacity(n);
+            let mut surface = Vec::with_capacity(n);
+            for ((_, t), tris) in cpu.iter().zip([&lower, &upper]) {
+                for (f, tri) in tris.iter().enumerate() {
+                    let p = (tri[0] + tri[1] + tri[2]) / 3.0;
+                    let nn = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize();
+                    let v = Vec3::from_array(sun.map(|x| x as Float)) - p;
+                    let d = v.length();
+                    let cosi = nn.dot(v / d).max(0.0);
+                    let r = d / au as Float;
+                    incident.push(crate::util::SOLAR_CONSTANT as Float * cosi / (r * r));
+                    surface.push(t[[0, f]]);
+                }
+            }
+            let got = absorbed(&factors, &albedo, &emissivity, Some(&incident), Some(&surface), Bounces::default()).unwrap();
+            let mut at = 0;
+            for (s, t) in cpu.iter_mut() {
+                let m = t.ncols();
+                let flux: Vec<Float> = (0..m).map(|f| (1.0 - prop.albedo) * incident[at + f] + got.scattered[at + f] + got.thermal[at + f]).collect();
+                s.step(t.view_mut(), Surface::Flux(ndarray::ArrayView1::from(&flux)), &prop, dt, dz, 0.0).unwrap();
+                at += m;
+            }
+        }
+        let mut worst = 0.0 as Float;
+        for (g, (_, t)) in gpu.iter().zip(&cpu) {
+            let d = g.download();
+            worst = worst.max(d.iter().zip(t.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, Float::max));
+        }
+        // The plate facing away is warmed by the other: well over what it would be without.
+        let away = cpu[1].1.row(0).iter().copied().fold(Float::INFINITY, Float::min);
+        measured(&format!("the exchange inside the GPU's loop against the host's, {steps} steps: {worst:.4} K at most; the plate facing away at {away:.1} K"));
+        assert!(worst < 0.01, "{worst} K");
+        assert!(away > 160.0, "{away} K");
     }
 
     #[test]

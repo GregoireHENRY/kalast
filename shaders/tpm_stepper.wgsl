@@ -115,6 +115,38 @@ fn inverse_capacity(f: u32, i: u32, temp: f32) -> f32 {
     return params.inv_dz2 / (props[at + 1u] * c);
 }
 
+/// `a - b` for two temperatures, found on their bits.
+///
+/// What a sum could not hold is `added - ((v + added) - v)`, zero in exact
+/// arithmetic. A compiler allowed to reorder floating-point sums sees that
+/// and removes it: Metal's does (its fast math is on, and wgpu has no switch
+/// for it), and every change under a float's spacing was then lost, the deep
+/// layers of a graded column standing still. The difference of two floats
+/// near each other is exact, so it is taken here from their mantissas, where
+/// nothing can be cancelled against the sum that made `a`.
+fn exact_difference(a: f32, b: f32) -> f32 {
+    let ia = bitcast<u32>(a);
+    let ib = bitcast<u32>(b);
+    let ea = i32((ia >> 23u) & 0xffu);
+    let eb = i32((ib >> 23u) & 0xffu);
+    // Two positive, normal floats in one binade or in neighbouring ones: anything else is a change large
+    // enough to need no care.
+    if ((((ia | ib) >> 31u) != 0u) || (ea == 0) || (eb == 0) || (ea == 255) || (eb == 255) || (abs(ea - eb) > 1)) {
+        return a - b;
+    }
+    var ma = i32((ia & 0x7fffffu) | 0x800000u);
+    var mb = i32((ib & 0x7fffffu) | 0x800000u);
+    var e = ea;
+    if (ea > eb) {
+        ma = ma * 2;
+        e = eb;
+    } else if (eb > ea) {
+        mb = mb * 2;
+    }
+    // A float is its mantissa times 2^(exponent - 150).
+    return ldexp(f32(ma - mb), e - 150);
+}
+
 /// The conductivity at the boundary between two layers: their harmonic mean.
 fn harmonic(a: f32, b: f32) -> f32 {
     return 2.0 * a * b / max(a + b, 1.1754944e-38);
@@ -244,7 +276,7 @@ fn implicit(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (j < last) {
             let added = d + rest[base + j];
             let next = v + added;
-            rest[base + j] = added - (next - v);
+            rest[base + j] = added - exact_difference(next, v);
             t[base + j] = next;
         } else {
             // The base holds no heat: it follows the layer above it.
@@ -332,7 +364,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         let v = t[base + j];
         let added = w1[base + j] + rest[base + j];
         let next = v + added;
-        rest[base + j] = added - (next - v);
+        rest[base + j] = added - exact_difference(next, v);
         t[base + j] = next;
     }
     t[base + last] = t[base + last] + w1[base + last];

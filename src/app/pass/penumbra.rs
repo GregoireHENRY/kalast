@@ -455,6 +455,48 @@ impl Pass {
         bindings: &super::Bindings,
         mesh: &gpu::MeshBuffer,
     ) -> wgpu::Buffer {
+        let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh);
+        let size = out.size();
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("facet shadows, disc, read"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        queue.submit(Some(encoder.finish()));
+        read
+    }
+
+    /// `facets` kept on the GPU: each facet's lit fraction written into each
+    /// of `targets` (`sim.shadows_into`), nothing read back.
+    pub fn facets_into(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bindings: &super::Bindings,
+        mesh: &gpu::MeshBuffer,
+        lit: &crate::app::facet_lit::FacetLit,
+        targets: &[&wgpu::Buffer],
+    ) {
+        if mesh.n_facets() == 0 || targets.is_empty() {
+            return;
+        }
+        let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh);
+        lit.encode(device, &mut encoder, &out, crate::app::facet_lit::Raw::Maps, mesh.n_facets(), targets);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    /// The facet passes, in an encoder not yet submitted, and the buffer
+    /// they write: each facet's four points' lit shares summed in fixed
+    /// point.
+    fn facets_encode(
+        &self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        bindings: &super::Bindings,
+        mesh: &gpu::MeshBuffer,
+    ) -> (wgpu::CommandEncoder, wgpu::Buffer) {
         let n = mesh.n_facets();
         let (groups_x, groups_y, stride) = crate::gpu::Context::dispatch_2d(n as u64);
         let (queue_buffer, walks_for) = self.facet_queue_buffers(device);
@@ -468,12 +510,6 @@ impl Pass {
             label: Some("facet shadows, disc"),
             size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("facet shadows, disc, read"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -506,9 +542,7 @@ impl Pass {
             pass.set_pipeline(&self.facets[2]);
             pass.dispatch_workgroups(256, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
-        queue.submit(Some(encoder.finish()));
-        read
+        (encoder, out)
     }
 
     fn targets_of(

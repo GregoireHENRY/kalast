@@ -48,6 +48,10 @@ exchange on the GPU (E2, E3).
 
 ## Still to do for the papers (plan, section 3.0)
 
+**Since (written 2 December 2026):** every item of this table is done on the CPU and on the GPU, but two parts of
+E7 finished on 2 December. Item by item, with commits and tests: `notes/2026-12-02_status/README.md`, section 2.
+The table below is the state on 18 November.
+
 | | Item | State |
 |---|---|---|
 | E1 | the boundary condition takes an absorbed flux | done on the CPU; the GPU as described above |

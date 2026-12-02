@@ -2,6 +2,10 @@ use crate::Float;
 
 pub const EPSILON: Float = crate::fmod::EPSILON;
 
+/// The engine's floating-point width in bits: 32, or 64 when kalast is built
+/// with `use_f64`. What a GPU computes stays single precision either way.
+pub const FLOAT_BITS: u32 = (std::mem::size_of::<Float>() * 8) as u32;
+
 pub const HOUR: Float = 3600.0;
 pub const DAY: Float = 24.0 * HOUR;
 

@@ -66,6 +66,8 @@ for Didymos, and assuming one would be inventing data.
 import numpy
 
 from kalast._rs.tpm import emit as _emit
+from kalast._rs.tpm.radiance import Band as _Band
+from kalast._rs.tpm.radiance import disc_flux, observed, thermal_image  # noqa: F401
 
 #: TIRI's filter names as they appear in `response.csv` column suffixes.
 TIRI_FILTERS = ("a", "b", "c", "d", "e", "f", "g")
@@ -131,6 +133,10 @@ def load_tiri_response(path, filters=TIRI_FILTERS):
 class BandRadiance:
     """Band-averaged radiance as a function of temperature, tabulated.
 
+    The table is the Rust core's (`kalast._rs.tpm.radiance.Band`): the response integrated with Planck's radiance
+    by the trapezium, in double precision with the defined constants, and read between its nodes by straight
+    lines, as `GpuRadiance` reads the same table on the GPU. This class keeps the names scripts use.
+
     Parameters
     ----------
     wavelength : (nw,) array
@@ -143,45 +149,34 @@ class BandRadiance:
     t_range, n_table : optional
         Temperature range and table size. The default range spans anything a
         small airless body reaches, from deep night to subsolar perihelion.
+    chunk : int
+        Unused, kept so calls that pass it still work.
     """
 
     def __init__(self, wavelength, response, emissivity=1.0,
                  t_range=(30.0, 500.0), n_table=20000, chunk=1000):
-        self.wavelength = numpy.asarray(wavelength, dtype=numpy.float64)
-        self.response = numpy.asarray(response, dtype=numpy.float64)
+        self.wavelength = numpy.ascontiguousarray(wavelength, dtype=numpy.float64)
+        self.response = numpy.ascontiguousarray(response, dtype=numpy.float64)
         self.emissivity = float(emissivity)
         self.t_range = t_range
+        self._band = _Band(self.wavelength, self.response, self.emissivity,
+                           float(t_range[0]), float(t_range[1]), int(n_table))
 
         # Integral of the response, in metres. `bandwidth` is the same in
         # micrometres, which is the figure that explains why a wide filter
         # returns several times what a narrow one does.
-        self.norm = numpy.trapezoid(self.response, self.wavelength)
+        self.norm = self._band.norm
         self.bandwidth = float(self.norm * 1e6)
-        if self.norm <= 0:
-            raise ValueError("response integrates to zero")
 
         self.t_table = numpy.linspace(t_range[0], t_range[1], n_table)
-        # Built in chunks: the full (n_table, nw) Planck array would be 200 MB
-        # at this table size, and it is used once and discarded.
-        weighted = numpy.empty(n_table)
-        for i in range(0, n_table, chunk):
-            t_chunk = self.t_table[i:i + chunk, None]
-            b = planck(t_chunk, self.wavelength[None, :])
-            weighted[i:i + chunk] = numpy.trapezoid(
-                b * self.response[None, :], self.wavelength, axis=1
-            )
-        weighted *= self.emissivity
-        self.l_table = weighted
+        self.l_table = numpy.asarray(self._band.table)
         # Per micrometre, not per metre: the convention such products use.
-        self.averaged_table = weighted / self.norm * 1e-6
+        self.averaged_table = self.l_table / self.norm * 1e-6
 
         # Effective wavelength, response-weighted: the single wavelength that
         # best characterises the band, useful for reporting and for brightness
         # temperature sanity checks.
-        self.effective_wavelength = float(
-            numpy.trapezoid(self.response * self.wavelength, self.wavelength)
-            / self.norm
-        )
+        self.effective_wavelength = float(self._band.effective_wavelength)
 
     def __call__(self, temperature):
         """Band-integrated radiance `W/m2/sr` for each temperature."""
@@ -191,7 +186,18 @@ class BandRadiance:
                 f"temperature {t.min():.1f}-{t.max():.1f} K outside the "
                 f"tabulated range {self.t_range}; widen t_range"
             )
-        return numpy.interp(t, self.t_table, self.l_table)
+        return self._band.radiance(numpy.ascontiguousarray(t.ravel())).reshape(t.shape)
+
+    def solar_irradiance(self, dau, temperature=5772.0):
+        """The Sun's irradiance in the band at `dau` AU from it, `W/m2`.
+
+        For the sunlight a surface reflects in the band (`observed`). The Sun
+        is taken as a black body at `temperature`: 5772 K, its effective
+        temperature, gives the solar constant over every wavelength; in the
+        thermal infrared the Sun is some 5000 K bright. The band's emissivity
+        is not in it.
+        """
+        return self._band.solar_irradiance(float(dau), float(temperature))
 
     def band_averaged(self, temperature):
         """Band-averaged spectral radiance `W/m2/sr/um`.
@@ -200,16 +206,12 @@ class BandRadiance:
         see the module docstring.
         """
         t = numpy.asarray(temperature, dtype=numpy.float64)
-        return numpy.interp(t, self.t_table, self.averaged_table)
+        return self._band.radiance(numpy.ascontiguousarray(t.ravel())).reshape(t.shape) / self.norm * 1e-6
 
     def exact(self, temperature):
         """The same quantity as `__call__` without the table, to validate it."""
         t = numpy.atleast_1d(numpy.asarray(temperature, dtype=numpy.float64))
-        b = planck(t[:, None], self.wavelength[None, :])
-        return (
-            numpy.trapezoid(b * self.response[None, :], self.wavelength, axis=1)
-            * self.emissivity
-        )
+        return self._band.exact(numpy.ascontiguousarray(t.ravel())).reshape(t.shape)
 
     def max_interpolation_error(self, n_probe=997):
         """Worst relative error of the table against direct integration.
@@ -231,7 +233,7 @@ class BandRadiance:
         that a radiance round-trips.
         """
         r = numpy.asarray(radiance, dtype=numpy.float64)
-        return numpy.interp(r, self.l_table, self.t_table)
+        return self._band.brightness_temperature(numpy.ascontiguousarray(r.ravel())).reshape(r.shape)
 
 
 def tiri_bands(path, emissivity=1.0, filters=TIRI_FILTERS, **kwargs):

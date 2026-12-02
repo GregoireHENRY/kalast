@@ -1,0 +1,13 @@
+thermal_inertia,change,mean_K,rms_K,p99_K,max_K
+225.0,"as the coarse runs (240 steps, 12 days, 8 layers a skin depth)",0.176,0.246,0.511,5.97
+225.0,40 days,-0.242,0.256,0.438,0.68
+225.0,720 steps a day,-0.002,0.257,0.641,6.58
+225.0,1440 steps a day,-0.003,0.383,0.954,9.83
+225.0,20 layers a skin depth,-0.019,0.164,0.498,2.94
+225.0,twice as deep,0.455,0.48,0.755,1.02
+800.0,"as the coarse runs (240 steps, 12 days, 8 layers a skin depth)",0.094,0.121,0.25,2.08
+800.0,40 days,-0.205,0.235,0.426,0.56
+800.0,720 steps a day,-0.001,0.114,0.262,2.16
+800.0,1440 steps a day,-0.001,0.169,0.387,3.29
+800.0,20 layers a skin depth,-0.0,0.104,0.24,0.95
+800.0,twice as deep,0.198,0.212,0.336,0.4

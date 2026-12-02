@@ -1,6 +1,7 @@
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+use super::core::Laws;
 use crate::Float;
 
 pub const DIDYMOS: Properties = Properties {
@@ -11,6 +12,7 @@ pub const DIDYMOS: Properties = Properties {
     thermal_inertia: 320.0,
     conductivity: 0.0,
     diffusivity: 0.0,
+    laws: Laws::NONE,
 };
 
 pub const DIMORPHOS: Properties = Properties {
@@ -21,6 +23,7 @@ pub const DIMORPHOS: Properties = Properties {
     thermal_inertia: 320.0,
     conductivity: 0.0,
     diffusivity: 0.0,
+    laws: Laws::NONE,
 };
 
 pub const MOON: Properties = Properties {
@@ -31,6 +34,7 @@ pub const MOON: Properties = Properties {
     thermal_inertia: 55.0,
     conductivity: 0.0,
     diffusivity: 0.0,
+    laws: Laws::NONE,
 };
 
 // Wargnier2025: conductivity = 0.0683 or 0.0837)
@@ -43,6 +47,7 @@ pub const PHOBOS: Properties = Properties {
     thermal_inertia: 70.0,
     conductivity: 0.0,
     diffusivity: 0.0,
+    laws: Laws::NONE,
 };
 
 // Wargnier2025: thermal inertia = 20-85)
@@ -55,6 +60,7 @@ pub const DEIMOS: Properties = Properties {
     thermal_inertia: 20.0,
     conductivity: 0.0,
     diffusivity: 0.0,
+    laws: Laws::NONE,
 };
 
 #[cfg_attr(feature = "python", pyfunction)]
@@ -109,6 +115,12 @@ pub fn skin_depth_2pi(d: Float, p: Float) -> Float {
     (4.0 * crate::util::PI * d * p).sqrt()
 }
 
+/// One material for a whole body: its albedo and emissivity at the surface,
+/// and what its ground is made of. `laws` says how its conductivity and its
+/// heat capacity change with temperature, and its albedo with the Sun's angle
+/// of incidence: not at all, unless set. With laws of temperature the steps
+/// read the material by its `conductivity`, `density` and `heat_capacity`,
+/// as they read a `Ground`.
 #[derive(Clone, Default)]
 pub struct Properties {
     pub albedo: Float,
@@ -118,6 +130,7 @@ pub struct Properties {
     pub thermal_inertia: Float,
     pub conductivity: Float,
     pub diffusivity: Float,
+    pub laws: Laws,
 }
 
 impl Properties {
@@ -138,6 +151,29 @@ impl Properties {
             thermal_inertia,
             conductivity,
             diffusivity,
+            laws: Laws::NONE,
+        }
+    }
+
+    /// The largest stable time step (s) of the explicit scheme for layers
+    /// `dz` (m) apart, `s = 1/2` its limit: `stability_maxdt(D, dz^2, s)`,
+    /// or, for a material whose `laws` change it with temperature, the step
+    /// that holds at any of the `temperatures` it will meet, `(lowest,
+    /// highest)` in K (`GroundView::stability_maxdt_between`).
+    pub fn stability_maxdt(&self, dz: Float, s: Float, temperatures: Option<(Float, Float)>) -> anyhow::Result<Float> {
+        if !(self.conductivity > 0.0 && self.density > 0.0 && self.heat_capacity > 0.0) {
+            anyhow::bail!(
+                "the conductivity is {}, the density {} and the heat capacity {}: compute the conductivity from the \
+                 thermal inertia first, with compute_conductivity_diffusivity()",
+                self.conductivity,
+                self.density,
+                self.heat_capacity
+            );
+        }
+        let ground = super::core::GroundView::of(self);
+        match temperatures {
+            Some((lo, hi)) => ground.stability_maxdt_between(3, 1, dz, s, lo, hi),
+            None => ground.stability_maxdt(3, 1, dz, s),
         }
     }
 
@@ -163,7 +199,7 @@ impl std::fmt::Debug for Properties {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Properties(albedo={}, emissivity={}, density={}, heat_capacity={}, thermal_inertia={}, conductivity={}, diffusivity={})",
+            "Properties(albedo={}, emissivity={}, density={}, heat_capacity={}, thermal_inertia={}, conductivity={}, diffusivity={}",
             self.albedo,
             self.emissivity,
             self.density,
@@ -171,6 +207,16 @@ impl std::fmt::Debug for Properties {
             self.thermal_inertia,
             self.conductivity,
             self.diffusivity
-        )
+        )?;
+        if self.laws.radiative != 0.0 {
+            write!(f, ", radiative_conductivity={}", self.laws.radiative)?;
+        }
+        if let Some(c) = self.laws.heat_capacity {
+            write!(f, ", heat_capacity_polynomial={c:?}")?;
+        }
+        if self.laws.albedo != [0.0, 0.0] {
+            write!(f, ", albedo_incidence=({}, {})", self.laws.albedo[0], self.laws.albedo[1])?;
+        }
+        write!(f, ")")
     }
 }

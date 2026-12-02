@@ -1,0 +1,17 @@
+35 layers, top 1 mm, down to 1.88 m; 2400 steps a lunar day (1063 s), crank-nicolson, 2000 days; the explicit limit would be 15 s
+  day 500: equator 93.67 to 385.19 K, mean at the base 256.46 K (6 s)
+  day 1000: equator 93.67 to 385.19 K, mean at the base 256.36 K (12 s)
+  day 1500: equator 93.67 to 385.19 K, mean at the base 256.36 K (17 s)
+  day 2000: equator 93.67 to 385.19 K, mean at the base 256.36 K (23 s)
+last day against the one before: surface within 0.0001 K, the day's mean at any depth within 0.0000 K; day's balance absorbed + heat flow - emitted: +0.0107, +0.0098, +0.0090, +0.0088, +0.0040 W/m2
+latitude    0: noon  385.2 K, max  385.2, midnight  100.2, min   93.7; day mean at the surface  210.8, at 0.5 m  252.8, at 0.83 m  253.6, at 1.30 m  254.9 K
+latitude   20: noon  378.6 K, max  378.6, midnight   99.1, min   92.6; day mean at the surface  207.1, at 0.5 m  247.1, at 0.83 m  248.0, at 1.30 m  249.3 K
+latitude   26: noon  373.8 K, max  373.8, midnight   98.3, min   91.9; day mean at the surface  204.5, at 0.5 m  243.0, at 0.83 m  243.9, at 1.30 m  245.2 K
+latitude   30: noon  369.6 K, max  369.6, midnight   97.7, min   91.3; day mean at the surface  202.3, at 0.5 m  239.6, at 0.83 m  240.6, at 1.30 m  241.9 K
+latitude   60: noon  308.5 K, max  308.5, midnight   88.2, min   82.5; day mean at the surface  171.1, at 0.5 m  193.1, at 0.83 m  194.3, at 1.30 m  196.0 K
+  local time 20:00: 0 deg 110.3 K, 30 deg 107.5 K, 60 deg 96.9 K
+  local time 22:00: 0 deg 104.0 K, 30 deg 101.4 K, 60 deg 91.5 K
+  local time 00:00: 0 deg 100.2 K, 30 deg 97.7 K, 60 deg 88.2 K
+  local time 02:00: 0 deg 97.5 K, 30 deg 95.0 K, 60 deg 85.8 K
+  local time 04:00: 0 deg 95.4 K, 30 deg 92.9 K, 60 deg 83.9 K
+wrote notes/2026-11-23_moon_hayne/moon_hayne.png

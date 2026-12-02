@@ -430,6 +430,64 @@ fn quarters(t: &Poly2) -> [Poly2; 4] {
 mod tests {
     use super::*;
 
+    /// A ground of small square cells (two triangles each) at z = 0, facing up, from -n to n cells of `size`.
+    fn ground(n: i32, size: f64) -> Vec<crate::rays::Triangle> {
+        let mut out = Vec::new();
+        for i in -n..n {
+            for j in -n..n {
+                let (x, y) = (i as f64 * size, j as f64 * size);
+                out.push([[x, y, 0.0], [x + size, y, 0.0], [x + size, y + size, 0.0]]);
+                out.push([[x, y, 0.0], [x + size, y + size, 0.0], [x, y + size, 0.0]]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn on_the_edge_of_a_wall_s_shadow_half_the_disc_is_seen() {
+        // A tiny facet under the edge of a wide wall that hides the half x < 0 of the sky toward the Sun overhead:
+        // half of the limb-darkened disc, by symmetry, whatever the darkening.
+        let mut tris = vec![[[-1e-3, -1e-3, 0.0], [1e-3, -1e-3, 0.0], [0.0, 1e-3, 0.0]]];
+        tris.push([[0.0, -1e4, 10.0], [-1e4, 0.0, 10.0], [0.0, 1e4, 10.0]]);
+        let sun = Disc { centre: [0.0, 0.0, 1e3], radius: 50.0, samples: 256, probe: 16 };
+        let lit = lit_fractions_disc(&tris, sun, 0..1)[0];
+        assert!((lit - 0.5).abs() < 0.02, "{lit}");
+        // A point Sun just off the edge's line: all or nothing.
+        let point = |x: f64| lit_fractions_disc(&tris, Disc { centre: [x, 0.0, 1e3], radius: 0.0, samples: 1, probe: 0 }, 0..1)[0];
+        assert_eq!(point(-5.0), 0.0);
+        assert_eq!(point(5.0), 1.0);
+        // Deeper in the shadow, less of the disc; out of it, all.
+        let at = |x: f64| lit_fractions_disc(&tris, Disc { centre: [x, 0.0, 1e3], ..sun }, 0..1)[0];
+        assert!(at(-20.0) < lit && lit < at(20.0));
+        assert_eq!(at(-120.0), 0.0);
+        assert_eq!(at(120.0), 1.0);
+    }
+
+    #[test]
+    fn with_a_point_sun_the_rays_are_the_exact_clipping_where_a_facet_is_all_lit_or_all_dark() {
+        // A ground of cells under a tilted plate, the Sun far off at 30 degrees.
+        let mut tris = ground(12, 1.0);
+        tris.push([[-3.3, -2.1, 2.0], [4.1, -2.6, 2.6], [0.4, 3.9, 2.2]]);
+        let dir = [0.5f64, 0.1, 0.86];
+        let far = 1e9;
+        let sun = Disc { centre: dir.map(|v| v * far), radius: 0.0, samples: 1, probe: 0 };
+        let rays = lit_fractions_disc(&tris, sun, 0..tris.len() - 1);
+        let narrow: Vec<[Vec3; 3]> = tris.iter().map(|t| t.map(|p| Vec3::new(p[0] as Float, p[1] as Float, p[2] as Float))).collect();
+        let exact = lit_fractions(&narrow, Vec3::new(dir[0] as Float, dir[1] as Float, dir[2] as Float));
+        let (mut whole, mut agree) = (0, 0);
+        for (k, r) in rays.iter().enumerate() {
+            let e = exact[k].fraction() as f64;
+            if e == 0.0 || e == 1.0 {
+                whole += 1;
+                agree += (*r == e) as usize;
+            } else {
+                // A facet the shadow's edge crosses: the four points see some of it.
+                assert!((r - e).abs() <= 0.75, "facet {k}: {r} against {e}");
+            }
+        }
+        assert!(whole > 400 && agree == whole, "{agree} of {whole}");
+    }
+
     fn tri(a: [Float; 2], b: [Float; 2], c: [Float; 2]) -> Poly2 {
         Poly2::tri(a, b, c)
     }
@@ -740,6 +798,148 @@ pub fn lit_fractions_where(
     out
 }
 
+/// The limb darkening of the Sun's disc, `I(mu) = 1 - u (1 - mu)`, as the GPU's shadows have it
+/// (`LIMB_DARKENING` in `shaders/raytrace.wgsl`).
+pub const LIMB_DARKENING: f64 = 0.56;
+
+const GOLDEN_ANGLE: f64 = 2.399_963_2;
+const TAU: f64 = std::f64::consts::TAU;
+
+/// A turn of the disc's pattern for each point, the GPU's (`ray_turn` in `shaders/sun_rays.wgsl`), so that the two
+/// trace the same rays.
+fn turn(key: u32) -> f64 {
+    let mut h = key.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    h = ((h >> ((h >> 28) + 4)) ^ h).wrapping_mul(277_803_737);
+    h = (h >> 22) ^ h;
+    h as f64 * (TAU / 4_294_967_296.0)
+}
+
+/// The squared radius, on the disc of radius 1, inside which a share `t` of the limb-darkened disc's light falls:
+/// the radial distribution inverted by Newton's method, as the GPU does.
+fn limb_radius2(t: f64) -> f64 {
+    let u = LIMB_DARKENING;
+    let total = 1.0 - u / 3.0;
+    let mut x = t;
+    for _ in 0..6 {
+        let mu = (1.0 - x).max(0.0).sqrt();
+        let f = ((1.0 - u) * x + u * (2.0 / 3.0) * (1.0 - mu * mu * mu)) / total - t;
+        let df = ((1.0 - u) + u * mu) / total;
+        x = (x - f / df.max(1e-6)).clamp(0.0, 1.0);
+    }
+    x
+}
+
+/// Sample `i` of `n` on the disc of radius 1, each carrying the same share of its light: the GPU's pattern.
+fn disc_sample(i: usize, n: usize, turn: f64) -> [f64; 2] {
+    let r = limb_radius2((i as f64 + 0.5) / n as f64).sqrt();
+    let phi = i as f64 * GOLDEN_ANGLE + turn;
+    [r * phi.cos(), r * phi.sin()]
+}
+
+/// How the Sun is traced: its centre, its radius (0 for a point), the rays a point across the disc and those tried
+/// first.
+#[derive(Clone, Copy, Debug)]
+pub struct Disc {
+    pub centre: [f64; 3],
+    pub radius: f64,
+    pub samples: usize,
+    pub probe: usize,
+}
+
+/// Each facet's lit share with the Sun a disc, traced as the GPU's ray mode traces it (`shaders/raytrace.wgsl`):
+/// its three corners and its centre, each seeing the share of the limb-darkened disc its rays reach, then their
+/// mean. `samples` rays a point, each carrying the same share of the disc's light; `probe` of them first, half on
+/// the rim and half inside, and where they all agree the rest are not traced (0: all of them everywhere). A point
+/// Sun, `radius` 0 or `samples` 1, takes one ray a point. A point whose surface faces away from the Sun's centre
+/// sees none of it.
+///
+/// `triangles` are every body's, in the frame of `sun.centre`: any of them can shadow any other. The result is for
+/// `facets`, a run of them (one body's), the disc's pattern turned for each point as the GPU turns it for that
+/// body's facets. On every core.
+pub fn lit_fractions_disc(triangles: &[crate::rays::Triangle], sun: Disc, facets: std::ops::Range<usize>) -> Vec<f64> {
+    let bvh = crate::rays::Bvh::new(triangles);
+    let first = facets.start;
+    each(facets.len(), |k| {
+        let f = first + k;
+        let t = &triangles[f];
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let (e1, e2) = (sub(t[1], t[0]), sub(t[2], t[0]));
+        let c = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let length = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        if !(length > 0.0) {
+            return 0.0;
+        }
+        let n = c.map(|v| v / length);
+        let centre = [0, 1, 2].map(|i| (t[0][i] + t[1][i] + t[2][i]) / 3.0);
+        let size = [e1, e2].iter().map(|e| (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt()).fold(0.0, f64::max);
+        let mut lit = 0.0;
+        for (j, p) in [t[0], t[1], t[2], centre].into_iter().enumerate() {
+            lit += seen(&bvh, p, n, size, f as u32, sun, turn(4 * k as u32 + j as u32));
+        }
+        lit / 4.0
+    })
+}
+
+/// The share of the Sun's light the point `p` of a surface facing `n` sees, as `ray_sun_seen` on the GPU.
+fn seen(bvh: &crate::rays::Bvh, p: [f64; 3], n: [f64; 3], size: f64, facet: u32, sun: Disc, turn: f64) -> f64 {
+    let to = [sun.centre[0] - p[0], sun.centre[1] - p[1], sun.centre[2] - p[2]];
+    let dist = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    let d = to.map(|v| v / dist);
+    if !(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0) {
+        return 0.0;
+    }
+    // Off the surface by what the GPU's offset is, a few units in the last place of single precision.
+    let lift = 16.0 * f32::EPSILON as f64 * size.max(p[0].abs().max(p[1].abs()).max(p[2].abs()));
+    let origin = [p[0] + lift * n[0], p[1] + lift * n[1], p[2] + lift * n[2]];
+    let skip = [facet, u32::MAX];
+    if !(sun.radius > 0.0) || sun.samples <= 1 {
+        return (!bvh.blocked_ray(origin, d, dist, skip)) as u8 as f64;
+    }
+    let side = if d[2].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let c = [d[1] * side[2] - d[2] * side[1], d[2] * side[0] - d[0] * side[2], d[0] * side[1] - d[1] * side[0]];
+    let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+    let t1 = c.map(|v| v / l);
+    let t2 = [d[1] * t1[2] - d[2] * t1[1], d[2] * t1[0] - d[0] * t1[2], d[0] * t1[1] - d[1] * t1[0]];
+    let hidden = |s: [f64; 2]| {
+        let target = [0, 1, 2].map(|i| sun.centre[i] + sun.radius * (s[0] * t1[i] + s[1] * t2[i]) - origin[i]);
+        let len = (target[0] * target[0] + target[1] * target[1] + target[2] * target[2]).sqrt();
+        bvh.blocked_ray(origin, target.map(|v| v / len), len, skip)
+    };
+    if sun.probe > 0 && sun.samples > sun.probe {
+        let rim = sun.probe / 2;
+        let mut count = 0;
+        for i in 0..sun.probe {
+            let s = if i < rim {
+                let phi = (i as f64 + 0.5) * (TAU / rim as f64) + turn;
+                [0.999 * phi.cos(), 0.999 * phi.sin()]
+            } else {
+                disc_sample(i - rim, sun.probe - rim, turn)
+            };
+            count += hidden(s) as usize;
+        }
+        if count == 0 {
+            return 1.0;
+        }
+        if count == sun.probe {
+            return 0.0;
+        }
+    }
+    let seen = (0..sun.samples).filter(|&i| !hidden(disc_sample(i, sun.samples, turn))).count();
+    seen as f64 / sun.samples as f64
+}
+
+/// `f` for each of `0..n`, on every core where there are threads to have.
+#[cfg(not(target_arch = "wasm32"))]
+fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    use rayon::prelude::*;
+    (0..n).into_par_iter().map(f).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn each<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
+    (0..n).map(f).collect()
+}
+
 #[cfg(feature = "python")]
 pub(crate) mod py {
     use numpy::{AllowTypeChange, PyArray1, PyArrayLike2, PyReadonlyArrayDyn};
@@ -793,6 +993,41 @@ pub(crate) mod py {
             tris.push(tri);
         }
         Ok(tris)
+    }
+
+    /// Each facet's lit share with the Sun a disc, traced with rays as the GPU's ray mode does
+    /// (`config.shadows.method = "rays"`), on the CPU: its three corners and its centre, each seeing the share of
+    /// the limb-darkened disc its rays reach. `(n_facets,)` in `[0, 1]`, for the facets `facets = (first, count)`
+    /// (all of them for `None`): one body's, so that the disc's pattern turns as the GPU's does for that body.
+    ///
+    /// `vertices` and `indices` are every body's, in one frame with `sun`, the Sun's centre: any facet can shadow
+    /// any other, the body's own relief and the other body. `radius` is the Sun's (0 for a point Sun, one ray a
+    /// point); `samples` the rays a point across the disc, each carrying the same share of its light; `probe` the
+    /// rays tried first, the rest only where they disagree (0: all of them). The GPU's defaults are 64 and 16.
+    #[pyfunction]
+    #[pyo3(name = "lit_fractions_disc", signature = (vertices, indices, sun, radius=0.0, samples=64, probe=16, facets=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn py_lit_fractions_disc<'py>(
+        py: Python<'py>,
+        vertices: PyArrayLike2<'py, Float, AllowTypeChange>,
+        indices: PyReadonlyArrayDyn<'py, u32>,
+        sun: [f64; 3],
+        radius: f64,
+        samples: usize,
+        probe: usize,
+        facets: Option<(usize, usize)>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let tris: Vec<crate::rays::Triangle> = triangles(vertices, indices)?.iter().map(|t| t.map(|p| [p.x as f64, p.y as f64, p.z as f64])).collect();
+        let (first, count) = facets.unwrap_or((0, tris.len()));
+        if first + count > tris.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("facets {first} to {} of {}", first + count, tris.len())));
+        }
+        if !(radius >= 0.0 && radius.is_finite()) || samples == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("a Sun of radius {radius} traced by {samples} rays a point: a radius of 0 or more, a ray or more")));
+        }
+        let disc = super::Disc { centre: sun, radius, samples, probe };
+        let out = py.detach(|| super::lit_fractions_disc(&tris, disc, first..first + count));
+        Ok(PyArray1::from_vec(py, out))
     }
 
     /// Exact lit fraction per facet, `(n_facets,)` in `[0, 1]`.

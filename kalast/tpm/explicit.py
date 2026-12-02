@@ -79,39 +79,24 @@ in both, RKC keeps its `s^2` timestep with nothing but array arithmetic.
 Those are exactly the directions the roughness and lateral-heating work in
 `notes/2026-08-27_conduction_solvers/` points at, which is why this was
 worth measuring rather than assuming either way.
+
+The numbers are the Rust core's, `kalast._rs.tpm.nodes.Explicit` and the RKC
+functions beside it; this module keeps the names scripts call. For new work,
+`kalast.tpm.core.Stepper("rkc")` steps the conservative layered column, on
+the CPU or the GPU.
 """
 
 import functools
 
 import numpy
 
+from kalast._rs.tpm import nodes as _nodes
+
 SCHEMES = ("forward-euler", "rkc")
 
 #: Verwer's standard damping for RKC. Larger values widen the stability
 #: region around the real axis and shorten it.
 DEFAULT_DAMPING = 2.0 / 13.0
-
-
-def _chebyshev(w0, s):
-    """`T_j(w0)` for `j = 0..s`, by the three-term recursion."""
-    t = numpy.empty(s + 1)
-    t[0] = 1.0
-    if s >= 1:
-        t[1] = w0
-    for j in range(2, s + 1):
-        t[j] = 2.0 * w0 * t[j - 1] - t[j - 2]
-    return t
-
-
-def _chebyshev_derivative(w0, s):
-    """`T'_j(w0)` for `j = 0..s`, by the differentiated recursion."""
-    t = _chebyshev(w0, s)
-    d = numpy.zeros(s + 1)
-    if s >= 1:
-        d[1] = 1.0
-    for j in range(2, s + 1):
-        d[j] = 2.0 * t[j - 1] + 2.0 * w0 * d[j - 1] - d[j - 2]
-    return d
 
 
 def rkc_coefficients(s, damping=DEFAULT_DAMPING):
@@ -125,21 +110,7 @@ def rkc_coefficients(s, damping=DEFAULT_DAMPING):
     and `mu[j] + nu[j] = 1`, which is what makes the method first-order
     consistent regardless of `s`.
     """
-    if s < 1:
-        raise ValueError("s must be at least 1")
-    w0 = 1.0 + damping / (s * s)
-    t = _chebyshev(w0, s)
-    d = _chebyshev_derivative(w0, s)
-    w1 = t[s] / d[s]
-
-    mu = numpy.zeros(s + 1)
-    nu = numpy.zeros(s + 1)
-    mu_tilde = numpy.zeros(s + 1)
-    for j in range(2, s + 1):
-        mu[j] = 2.0 * w0 * t[j - 1] / t[j]
-        nu[j] = -t[j - 2] / t[j]
-        mu_tilde[j] = 2.0 * w1 * t[j - 1] / t[j]
-    return w1 / w0, mu, nu, mu_tilde
+    return _nodes.rkc_coefficients(int(s), float(damping))
 
 
 @functools.lru_cache(maxsize=None)
@@ -156,52 +127,12 @@ def rkc_stability_boundary(s, damping=DEFAULT_DAMPING, tol=1e-6):
     coarse and then bisected, because the polynomial is cheap in bulk but the
     interval to search grows like `s^2`.
     """
-    mu_tilde_1, mu, nu, mu_tilde = rkc_coefficients(s, damping)
-
-    def amplification(z):
-        """`R_s(z)`, evaluated over a whole array of `z` at once."""
-        z = numpy.asarray(z, dtype=numpy.float64)
-        y_prev2 = numpy.ones_like(z)
-        y_prev = 1.0 + mu_tilde_1 * z
-        for j in range(2, s + 1):
-            y = mu[j] * y_prev + nu[j] * y_prev2 + mu_tilde[j] * z * y_prev
-            y_prev2, y_prev = y_prev, y
-        return y_prev
-
-    # Stability grows like s^2; scan past that, and take the *first* crossing
-    # so an isolated stable island beyond it is not mistaken for the boundary.
-    hi = 2.5 * s * s + 4.0
-    zs = numpy.linspace(0.0, hi, max(20000, 400 * s))
-    unstable = numpy.abs(amplification(-zs)) > 1.0
-    unstable[0] = False  # R(0) = 1 exactly; rounding must not read as unstable
-    idx = int(numpy.argmax(unstable))
-    if not unstable[idx]:
-        # Never silently return the end of the scan: an over-estimated
-        # boundary is an unstable run, which is worse than a failure here.
-        raise RuntimeError(
-            f"no stability boundary found for s={s} below {hi:.4g}; the "
-            "Chebyshev recursion has probably lost precision at this many "
-            "stages -- use fewer stages, or the implicit solver"
-        )
-
-    lo_z, hi_z = zs[idx - 1], zs[idx]
-    while hi_z - lo_z > tol:
-        mid = 0.5 * (lo_z + hi_z)
-        if abs(amplification(-mid)) > 1.0:
-            hi_z = mid
-        else:
-            lo_z = mid
-    return float(lo_z)
+    return _nodes.rkc_stability_boundary(int(s), float(damping), float(tol))
 
 
 def stages_for(speedup, damping=DEFAULT_DAMPING):
     """Smallest `s` whose timestep is at least `speedup` x forward Euler's."""
-    s = 1
-    while rkc_stability_boundary(s, damping) / 2.0 < speedup:
-        s += 1
-        if s > 200:
-            raise ValueError("speedup too large to reach with RKC")
-    return s
+    return _nodes.rkc_stages_for(float(speedup), float(damping))
 
 
 class Solver:
@@ -234,129 +165,33 @@ class Solver:
         self.z = z
         self.dt = float(dt)
         self.scheme = scheme
-        self.nx = nx = z.size
+        self.nx = z.size
         self.damping = damping
+        self._rs = _nodes.Explicit(numpy.ascontiguousarray(z), diffusivity, self.dt,
+                                   rkc=scheme == "rkc", stages=stages, damping=float(damping))
 
-        dz = numpy.diff(z)
-        d = numpy.broadcast_to(
-            numpy.asarray(diffusivity, dtype=numpy.float64), (nx,)
-        )
-        h_lo, h_hi = dz[:-1], dz[1:]
-        total = h_lo + h_hi
-        # D times the variable-spacing second difference weights, no dt: the
-        # stages each apply their own multiple of dt.
-        self.a = d[1:-1] * 2.0 / (h_lo * total)
-        self.c = d[1:-1] * 2.0 / (h_hi * total)
-
+        # D times the variable-spacing second difference weights, no dt, a
+        # node between the surface and the base.
+        self.a = self._rs.a
+        self.c = self._rs.c
         # Largest eigenvalue magnitude of the discrete operator, bounded by
         # Gershgorin: the tightest node sets the whole column's limit.
-        self.spectral_radius = float(2.0 * (self.a + self.c).max())
-        self.max_dt_forward_euler = 2.0 / self.spectral_radius
-
-        if scheme == "rkc":
-            need = self.dt / self.max_dt_forward_euler
-            self.stages = stages if stages is not None else stages_for(need, damping)
-            self.beta = rkc_stability_boundary(self.stages, damping)
-            if self.dt > self.beta / self.spectral_radius:
-                raise ValueError(
-                    f"dt={self.dt:.3g}s needs more than {self.stages} RKC stages "
-                    f"(stable to {self.beta / self.spectral_radius:.3g}s); "
-                    "raise stages or lower dt"
-                )
-            self._coefs = rkc_coefficients(self.stages, damping)
-            self.speedup = self.beta / 2.0 / self.stages
-        else:
-            self.stages = 1
-            self.beta = 2.0
-            self.speedup = 1.0
-            if self.dt > self.max_dt_forward_euler:
-                raise ValueError(
-                    f"dt={self.dt:.3g}s exceeds the forward-Euler stability "
-                    f"limit {self.max_dt_forward_euler:.3g}s; use scheme='rkc' "
-                    "or kalast.tpm.implicit"
-                )
-
+        self.spectral_radius = self._rs.spectral_radius
+        self.max_dt_forward_euler = self._rs.max_dt_forward_euler
+        self.stages = self._rs.stages
+        self.beta = self._rs.beta
+        self.speedup = self._rs.speedup
         self._twodz = 2.0 * (z[1] - z[0])
-
-    # -- operator --------------------------------------------------------
-
-    def _laplacian(self, t):
-        """`D d2T/dz2` at the interior nodes, shape `(n, nx-2)`."""
-        lo, mid, hi = t[:, :-2], t[:, 1:-1], t[:, 2:]
-        return self.a * (lo - mid) + self.c * (hi - mid)
-
-    def _apply_boundaries(self, t, surface, flux, conductivity, se, threshold):
-        """Set the surface and base nodes of `t` in place."""
-        if surface is not None:
-            t[:, 0] = surface
-        else:
-            _surface_newton(t, flux, se, conductivity, self._twodz,
-                            threshold=threshold)
-        t[:, -1] = t[:, -2]
-
-    def _step(self, temperature, surface=None, flux=None, conductivity=None,
-              se=None, threshold=0.1):
-        t, squeeze = _as_2d(temperature)
-        out = t.copy()
-        self._apply_boundaries(out, surface, flux, conductivity, se, threshold)
-
-        if self.scheme == "forward-euler":
-            out[:, 1:-1] += self.dt * self._laplacian(out)
-            self._apply_boundaries(out, surface, flux, conductivity, se, threshold)
-            return out[0] if squeeze else out
-
-        # RKC: the boundary is re-imposed at every stage, because the surface
-        # node is algebraic -- quasi-steady against the flux balance -- rather
-        # than something the stages integrate.
-        mu_tilde_1, mu, nu, mu_tilde = self._coefs
-        y0 = out
-        y_prev2 = y0
-        y_prev = y0.copy()
-        y_prev[:, 1:-1] += mu_tilde_1 * self.dt * self._laplacian(y0)
-        self._apply_boundaries(y_prev, surface, flux, conductivity, se, threshold)
-
-        for j in range(2, self.stages + 1):
-            y = mu[j] * y_prev + nu[j] * y_prev2
-            y[:, 1:-1] += mu_tilde[j] * self.dt * self._laplacian(y_prev)
-            self._apply_boundaries(y, surface, flux, conductivity, se, threshold)
-            y_prev2, y_prev = y_prev, y
-
-        return y_prev[0] if squeeze else y_prev
-
-    # -- stepping --------------------------------------------------------
 
     def step_dirichlet(self, temperature, surface_temperature):
         """One step with the surface temperature prescribed."""
-        return self._step(temperature, surface=surface_temperature)
+        return self._rs.step(temperature, surface=surface_temperature)
 
     def step_radiative(self, temperature, flux, conductivity, se,
                        threshold=0.1):
         """One step with the radiative surface balance."""
-        return self._step(temperature, flux=flux, conductivity=conductivity,
-                          se=se, threshold=threshold)
+        return self._rs.step(temperature, flux=flux, se=se, conductivity=conductivity,
+                             threshold=float(threshold))
 
     def reset(self):
         """No history to discard; present so the two solvers match."""
-
-
-def _surface_newton(t, flux, se, conductivity, twodz, max_iter=100,
-                    threshold=0.1):
-    """`routine.step_surface_newton` on a `(n, nx)` array, in place."""
-    t0 = t[:, 0].copy()
-    t1, t2 = t[:, 1], t[:, 2]
-    for _ in range(max_iter):
-        se_t3 = se * t0 * t0 * t0
-        fn = flux - se_t3 * t0 + conductivity * (-3.0 * t0 + 4.0 * t1 - t2) / twodz
-        dfn = -4.0 * se_t3 - 3.0 * conductivity / twodz
-        delta = fn / dfn
-        t0 -= delta
-        if numpy.abs(delta).max() < threshold:
-            break
-    t[:, 0] = t0
-
-
-def _as_2d(temperature):
-    t = numpy.asarray(temperature, dtype=numpy.float64)
-    if t.ndim == 1:
-        return t[None, :], True
-    return t, False

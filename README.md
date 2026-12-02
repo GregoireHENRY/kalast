@@ -179,6 +179,16 @@ Beyond the default `opt-level = 3` there is nothing worth adding:
 `lto = "fat"` + `codegen-units = 1` were measured on this project and gave
 no improvement.
 
+kalast computes in single precision. For double precision build with the
+`use_f64` feature: the engine, the UI app and the Python module then compute
+in `f64` (`kalast.Float` is `numpy.float64`), and what a GPU computes and
+draws stays single, as GPUs are.
+
+```sh
+maturin develop --release --features ext,use_f64       # the Python module
+cargo run --release --features use_f64 --bin kalast    # the UI app
+```
+
 The UI app can also be started from the kalast python module:
 
 ```sh

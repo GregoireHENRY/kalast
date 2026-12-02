@@ -82,7 +82,8 @@ const C2: f64 = 1.438769e-2;
 
 /// Planck radiance, W / m2 / m / sr. Zero where the exponent would overflow,
 /// which is the same cut the MATLAB makes at `C2 / (lambda T) >= 100`.
-fn planck(t: f64, lambda: f64) -> f64 {
+/// `craters` takes the same, so that the two roughness models compare.
+pub(crate) fn planck(t: f64, lambda: f64) -> f64 {
     if t <= 0.0 {
         return 0.0;
     }
@@ -266,6 +267,36 @@ impl Crater {
         // `Crater::valid_emission` and fall back to 1 beyond it.
         let r = if !r.is_finite() || r == 0.0 { 1.0 } else { r };
         (r, crater, flat)
+    }
+
+    /// The three angles `correction` takes, from a facet's normal and the directions of the Sun and of the
+    /// detector, all in one frame and of any length: the incidence, the emission, and the angle between the
+    /// two directions' projections on the facet (0 where either is along the normal).
+    pub fn angles(normal: [f64; 3], sun: [f64; 3], det: [f64; 3]) -> (f64, f64, f64) {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let unit = |a: [f64; 3]| {
+            let n = dot(a, a).sqrt();
+            if n > 0.0 { [a[0] / n, a[1] / n, a[2] / n] } else { a }
+        };
+        let (n, s, d) = (unit(normal), unit(sun), unit(det));
+        let (cs, cd) = (dot(n, s), dot(n, d));
+        let sp = [s[0] - cs * n[0], s[1] - cs * n[1], s[2] - cs * n[2]];
+        let dp = [d[0] - cd * n[0], d[1] - cd * n[1], d[2] - cd * n[2]];
+        let (ls, ld) = (dot(sp, sp).sqrt(), dot(dp, dp).sqrt());
+        let psi = if ls < 1e-12 || ld < 1e-12 { 0.0 } else { (dot(sp, dp) / (ls * ld)).clamp(-1.0, 1.0).acos() };
+        (cs.clamp(-1.0, 1.0).acos(), cd.clamp(-1.0, 1.0).acos(), psi)
+    }
+
+    /// `correction` for each facet of normals `normals`, with the Sun and the detector in the directions `sun`
+    /// and `det` of the normals' frame: the correction alone, one a facet.
+    pub fn corrections(&self, normals: &[[f64; 3]], sun: [f64; 3], det: [f64; 3]) -> Vec<f64> {
+        normals
+            .iter()
+            .map(|&n| {
+                let (i, e, psi) = Self::angles(n, sun, det);
+                self.correction(i, e, psi).0
+            })
+            .collect()
     }
 
     /// Whether the correction can be trusted at this emission angle.

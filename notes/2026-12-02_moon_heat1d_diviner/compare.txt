@@ -1,0 +1,179 @@
+1. THE SAME CASE IN THE TWO CODES: table A1 of Hayne et al. (2017), the equinox at 1 au, the equator
+
+                                                   max   midn.     min    mean |  0.13 m   0.5 m  0.83 m  1.30 m | rms   max   night night  all day   rms
+                                                                               |       (the day's mean at depth) | (less kalast's reference, K: rms and max more than an hour from sunrise and sunset; the night's rms and mean; max and rms of the whole day)
+kalast, top 0.5 mm, x1.1, 38400 steps a day (ref.)  385.19  100.23   93.72  210.85 |  251.71  252.93  253.79  255.01
+kalast, the same, 9600 steps                    385.19  100.23   93.72  210.85 |  251.71  252.94  253.80  255.02 |  0.02  0.09  0.00 +0.00   0.20   0.04
+kalast, the same, 4800 steps                    385.19  100.23   93.72  210.85 |  251.71  252.93  253.79  255.01 |  0.06  0.20  0.01 +0.00   0.47   0.10
+kalast, the same, 2400 steps                    385.19  100.24   93.72  210.85 |  251.69  252.92  253.78  255.00 |  0.12  0.43  0.01 +0.01   1.01   0.21
+kalast, the same, 2400 steps, Sun at the step's start  385.19  100.24   93.72  210.85 |  251.69  252.92  253.78  255.00 |  0.25  0.88  0.03 +0.02   2.11   0.44
+kalast, top 4 mm, x1.2                          385.20   99.75   93.28  210.56 |  251.53  252.77  253.63  254.85 |  0.42  0.80  0.51 -0.50   1.29   0.48
+kalast, top 2 mm, x1.2                          385.19  100.09   93.57  210.76 |  251.53  252.76  253.63  254.85 |  0.26  0.86  0.14 -0.14   1.71   0.40
+kalast, top 1 mm, x1.2 (the notes' grid)        385.19  100.20   93.67  210.83 |  251.54  252.78  253.65  254.87 |  0.25  0.88  0.03 -0.02   2.01   0.43
+kalast, top 0.5 mm, x1.2                        385.19  100.23   93.70  210.85 |  251.56  252.79  253.66  254.88 |  0.25  0.88  0.02 +0.01   2.11   0.44
+kalast, top 1 mm, x1.1                          385.19  100.21   93.68  210.83 |  251.68  252.91  253.77  255.00 |  0.25  0.88  0.02 -0.01   2.01   0.43
+kalast, top 0.25 mm, x1.05, 4800 steps          385.19  100.25   93.73  210.86 |  251.74  252.97  253.83  255.05 |  0.12  0.43  0.03 +0.02   1.05   0.22
+heat1d as it comes (m 10, n 4, b 20; top 3 mm, x1.25)  385.28   99.11   92.64  210.32 |  254.67  254.00     nan     nan |  0.90  1.98  1.08 -1.07   4.51   1.21
+heat1d m 10, n 5 (the paper's usual)            385.26   99.68   93.18  210.61 |  254.41  253.83     nan     nan |  0.60  2.01  0.51 -0.51   4.28   1.02
+heat1d m 10, n 20 (the paper's accurate grid)   385.19  101.39   94.80  211.44 |  253.67  253.46     nan     nan |  0.96  2.11  1.20 +1.19   3.61   1.25
+heat1d m 20, n 4                                385.30   97.99   91.61  209.74 |  253.77  253.63     nan     nan |  1.59  2.38  2.25 -2.25   2.50   1.60
+heat1d m 40, n 4                                385.31   97.32   91.01  209.38 |  253.33  253.48     nan     nan |  2.08  3.22  2.94 -2.93   3.23   2.10
+heat1d m 40, n 5, b 60                          385.28   98.02   91.66  209.74 |  253.07  253.29  254.00  255.21 |  1.58  2.45  2.24 -2.24   2.46   1.60
+heat1d m 40, n 10, b 60                         385.23   99.39   92.94  210.44 |  252.58  253.10  253.86  255.08 |  0.60  0.92  0.85 -0.85   0.92   0.60
+heat1d m 40, n 20, b 60                         385.21  100.07   93.58  210.79 |  252.32  253.02  253.82  255.03 |  0.11  0.16  0.15 -0.15   0.25   0.12
+heat1d m 40, n 50, b 60                         385.19  100.48   93.96  211.00 |  252.17  252.98  253.80  255.02 |  0.19  0.32  0.26 +0.26   0.48   0.20
+heat1d m 40, n 100, b 60                        385.19  100.62   94.09  211.06 |  252.12  252.96  253.79  255.01 |  0.28  0.47  0.40 +0.40   0.61   0.30
+heat1d m 80, n 100, b 60 (top 0.38 mm, x1.01)   385.19  100.37   93.85  210.93 |  251.90  252.92  253.78  255.00 |  0.10  0.18  0.15 +0.15   0.21   0.11
+heat1d as it comes, Crank-Nicolson              385.28   99.21   92.68  210.40 |  254.65  254.00     nan     nan |  0.87  2.43  0.95 -0.93   6.47   1.44
+heat1d as it comes, its Fourier solver          385.40  100.34   94.27  210.74 |  252.35  253.56     nan     nan |  0.33  1.17  0.30 +0.09   5.46   0.76
+heat1d as it comes, stepped 30 years            385.29   99.41   92.99  210.48 |  257.02  258.25     nan     nan |  0.73  1.95  0.79 -0.79   4.34   1.09
+heat1d m 40, n 4, b 60, stepped 60 years        385.31   97.50   91.21  209.47 |  254.75  256.05  256.90  258.11 |  1.96  3.11  2.77 -2.77   3.13   1.98
+heat1d m 40, n 50, b 60, stepped 60 years       385.19  100.55   94.04  211.03 |  252.71  253.94  254.80  256.02 |  0.23  0.36  0.33 +0.33   0.51   0.25
+
+2. THE OTHER LATITUDES, the same case
+
+                                                   max   midn.     min    mean |  0.13 m   0.5 m  0.83 m  1.30 m | rms   max   night night  all day   rms
+                                                                               |       (the day's mean at depth) | (less kalast's reference, K: rms and max more than an hour from sunrise and sunset; the night's rms and mean; max and rms of the whole day)
+lat 20: kalast, top 0.5 mm, x1.1, 4800 steps (ref.)  378.65   99.14   92.70  207.16 |  245.99  247.24  248.13  249.39
+lat 20: kalast, top 1 mm, x1.2                  378.65   99.10   92.65  207.14 |  245.84  247.09  247.99  249.25 |  0.19  0.66  0.03 -0.03   1.47   0.32
+lat 20: heat1d as it comes                      378.74   98.01   91.61  206.63 |  248.80  248.21     nan     nan |  0.88  1.77  1.09 -1.09   3.85   1.13
+lat 20: heat1d m 40, n 50, b 60                 378.65   99.38   92.93  207.30 |  246.43  247.25  248.10  249.36 |  0.18  0.28  0.25 +0.25   0.44   0.19
+lat 20: heat1d m 80, n 100, b 60                378.65   99.27   92.83  207.24 |  246.17  247.20  248.08  249.35 |  0.11  0.20  0.14 +0.14   0.50   0.13
+lat 26: kalast, top 0.5 mm, x1.1, 4800 steps (ref.)  373.76   98.35   91.96  204.51 |  241.90  243.15  244.07  245.36
+lat 26: kalast, top 1 mm, x1.2                  373.76   98.31   91.91  204.48 |  241.75  243.01  243.93  245.22 |  0.19  0.65  0.03 -0.03   1.43   0.31
+lat 26: heat1d as it comes                      373.85   97.21   90.88  203.97 |  244.59  244.07     nan     nan |  0.89  1.76  1.10 -1.10   3.72   1.12
+lat 26: heat1d m 40, n 50, b 60                 373.76   98.58   92.19  204.64 |  242.31  243.15  244.02  245.31 |  0.17  0.27  0.24 +0.24   0.43   0.18
+lat 26: heat1d m 80, n 100, b 60                373.76   98.48   92.09  204.58 |  242.06  243.10  244.00  245.29 |  0.11  0.20  0.13 +0.13   0.48   0.13
+lat 30: kalast, top 0.5 mm, x1.1, 4800 steps (ref.)  369.62   97.68   91.35  202.30 |  238.49  239.75  240.69  242.01
+lat 30: kalast, top 1 mm, x1.2                  369.62   97.65   91.30  202.28 |  238.34  239.62  240.55  241.87 |  0.18  0.65  0.03 -0.03   1.39   0.31
+lat 30: heat1d as it comes                      369.71   96.55   90.26  201.76 |  241.09  240.62     nan     nan |  0.89  1.75  1.11 -1.10   3.60   1.11
+lat 30: heat1d m 10, n 20                       369.62   98.74   92.35  202.84 |  240.23  240.16     nan     nan |  0.88  1.84  1.09 +1.09   3.02   1.10
+lat 30: heat1d m 40, n 50, b 60                 369.62   97.91   91.57  202.43 |  238.88  239.73  240.62  241.94 |  0.17  0.26  0.23 +0.23   0.42   0.18
+lat 30: heat1d m 80, n 100, b 60                369.62   97.81   91.47  202.37 |  238.64  239.68  240.60  241.92 |  0.11  0.20  0.13 +0.13   0.47   0.13
+lat 60: kalast, top 0.5 mm, x1.1, 4800 steps (ref.)  308.54   88.18   82.51  171.07 |  191.70  193.17  194.37  196.06
+lat 60: kalast, top 1 mm, x1.2                  308.54   88.15   82.47  171.05 |  191.61  193.09  194.29  195.98 |  0.16  0.52  0.02 -0.02   0.93   0.24
+lat 60: heat1d as it comes                      308.65   87.04   81.43  170.52 |  193.11  193.45     nan     nan |  0.89  1.42  1.12 -1.12   2.34   0.99
+lat 60: heat1d m 10, n 20                       308.54   88.98   83.28  171.49 |  192.77  193.21     nan     nan |  0.71  1.40  0.81 +0.81   2.03   0.84
+lat 60: heat1d m 40, n 50, b 60                 308.54   88.34   82.67  171.16 |  191.88  192.97  194.12  195.81 |  0.12  0.17  0.16 +0.16   0.31   0.12
+lat 60: heat1d m 80, n 100, b 60                308.54   88.27   82.59  171.12 |  191.73  192.94  194.11  195.81 |  0.08  0.16  0.09 +0.09   0.33   0.09
+
+3. HAYNE ET AL.'S FIGURE A4 (the equator: minimum 93, mean 212, maximum 388 K at the surface, 255 K at 0.5 m)
+
+                                                               min    mean     max   0.5 m
+kalast, table A1, 1 au (albedo 0.12, H 0.06)                 93.67  210.83  385.19  252.78
+kalast, the Sun at 0.9833 au (noon at perihelion), H 0.06    94.12  212.42  388.46  255.30
+kalast, the Sun at 0.9833 au, H 0.07                         93.14  211.93  388.50  255.10
+heat1d as it comes (perihelion, H 0.07, m 10, n 4)           91.76  210.70  388.57  256.19
+heat1d, perihelion, H 0.06                                   92.97  211.31  388.53  256.42
+heat1d, perihelion, H 0.07, m 80, n 100, b 60                93.16  211.40  388.48  255.16
+heat1d, perihelion, H 0.06, m 80, n 100, b 60                94.18  211.92  388.44  255.35
+
+4. THE APOLLO SITES: the day's mean (Keihm & Langseth 1973; Hayne et al. 2017, table A2: 216 and 256 K at 20 N, surface and 1.30 m; 211 and 252 K at 26 N, surface and 0.83 m; each +-5 K)
+
+                                                                    A17 surf  A17 1.3m  A15 surf  A15 .83m   less Apollo:    A17 surf, 1.30 m; A15 surf, 0.83 m
+kalast, table A1 as it is (albedo 0.12)                               207.14    249.25    204.48    243.93     -8.9   -6.7   -6.5   -8.1
+kalast, albedo 0.07                                                   210.22    253.75    207.56    248.44     -5.8   -2.2   -3.4   -3.6
+kalast, albedo 0.06                                                   210.82    254.63    208.16    249.32     -5.2   -1.4   -2.8   -2.7
+kalast, albedo 0.07, its growth with incidence scaled by 0.07/0.12    213.60    257.19    211.17    252.24     -2.4   +1.2   +0.2   +0.2
+kalast, albedo 0.06, growth scaled by 0.06/0.12                       214.77    258.68    212.37    253.79     -1.2   +2.7   +1.4   +1.8
+kalast, the same with the Sun 1.54 deg north                          215.99    260.08    214.00    255.68     -0.0   +4.1   +3.0   +3.7
+heat1d m 40, n 50, b 60: albedo 0.07                                  210.38    253.90    207.73    248.56     -5.6   -2.1   -3.3   -3.4
+heat1d m 40, n 50, b 60: albedo 0.06, growth scaled                   214.94    258.92    212.54    254.02     -1.1   +2.9   +1.5   +2.0
+heat1d m 40, n 50, b 60: the same, noon at 1 au (Sun 1.54 deg north)    215.87    260.35    213.86    255.94     -0.1   +4.4   +2.9   +3.9
+heat1d's own validation run (m 20, n 4, b 30)                         214.60       nan    212.60    256.29     -1.4   +nan   +1.6   +4.3
+   heat1d's validation, apollo17: surface 214.60; at 0.13 m 258.52, 0.83 m 259.54, 1.02 m (its base) 260.01
+   heat1d's validation, apollo15: surface 212.60; at 0.13 m 255.21, 0.83 m 256.29, 1.02 m (its base) 256.77
+
+5. THE NIGHT AGAINST DIVINER'S REGOLITH TEMPERATURES (the points of Hayne et al.'s figure A2, as heat1d ships them)
+
+latitude 0: local time    20:29  21:29  22:28  23:30  00:29  01:29  02:30  03:29  04:29    mean    rms
+  Diviner, regolith          107.5  104.6  102.4  100.4   98.9   97.7   96.3   95.1   94.1
+  kalast, table A1 (H 0.06)   +0.9   +0.8   +0.7   +0.7   +0.6   +0.5   +0.6   +0.8   +0.8   +0.71   0.73
+  kalast, H 0.07              -0.1   -0.3   -0.4   -0.4   -0.5   -0.6   -0.4   -0.2   -0.2   -0.33   0.36
+  kalast, H 0.05              +2.1   +2.0   +1.9   +1.9   +1.7   +1.7   +1.8   +2.0   +2.0   +1.89   1.89
+  kalast, H 0.08              -0.9   -1.1   -1.2   -1.2   -1.3   -1.4   -1.3   -1.1   -1.0   -1.16   1.17
+  kalast, Ks -20 %            -0.9   -0.9   -0.9   -0.8   -0.9   -0.9   -0.7   -0.4   -0.4   -0.75   0.78
+  kalast, Ks +20 %            +2.4   +2.1   +1.9   +1.9   +1.7   +1.5   +1.6   +1.8   +1.8   +1.85   1.87
+  kalast, Kd -20 %            -0.8   -1.0   -1.2   -1.2   -1.4   -1.5   -1.3   -1.2   -1.2   -1.18   1.20
+  kalast, Kd +20 %            +2.4   +2.3   +2.2   +2.3   +2.2   +2.1   +2.3   +2.5   +2.5   +2.33   2.33
+  heat1d as it comes          -0.2   -0.3   -0.5   -0.5   -0.6   -0.6   -0.5   -0.3   -0.2   -0.40   0.43
+  heat1d m 10, n 20           +2.2   +2.0   +1.8   +1.8   +1.7   +1.6   +1.7   +1.9   +1.9   +1.86   1.86
+  heat1d m 80, n 100          +1.1   +0.9   +0.8   +0.8   +0.7   +0.6   +0.8   +1.0   +1.0   +0.84   0.85
+  the scale height at which kalast's mean difference is nought, between the two runs: 0.067 m
+latitude 30: local time    20:30  21:30  22:30  23:31  00:29  01:29  02:31  03:30  04:31    mean    rms
+  Diviner, regolith          105.1  102.1   99.9   98.0   96.7   95.3   94.0   92.8   91.8
+  kalast, table A1 (H 0.06)   +0.5   +0.5   +0.4   +0.5   +0.2   +0.3   +0.5   +0.7   +0.7   +0.48   0.50
+  kalast, H 0.07              -0.5   -0.5   -0.6   -0.6   -0.8   -0.7   -0.6   -0.3   -0.3   -0.53   0.55
+  kalast, H 0.05              +1.7   +1.6   +1.6   +1.6   +1.4   +1.5   +1.6   +1.8   +1.8   +1.62   1.62
+  kalast, H 0.08              -1.2   -1.3   -1.4   -1.4   -1.6   -1.5   -1.4   -1.1   -1.1   -1.33   1.34
+  kalast, Ks -20 %            -1.3   -1.2   -1.1   -1.0   -1.2   -1.0   -0.8   -0.5   -0.5   -0.95   0.99
+  kalast, Ks +20 %            +1.9   +1.8   +1.6   +1.6   +1.3   +1.4   +1.4   +1.6   +1.6   +1.59   1.60
+  kalast, Kd -20 %            -1.1   -1.2   -1.3   -1.4   -1.6   -1.6   -1.5   -1.2   -1.2   -1.35   1.36
+  kalast, Kd +20 %            +1.9   +2.0   +1.9   +2.0   +1.8   +1.9   +2.1   +2.3   +2.4   +2.04   2.04
+  heat1d as it comes          -0.6   -0.7   -0.7   -0.7   -0.9   -0.8   -0.7   -0.4   -0.4   -0.66   0.68
+  heat1d m 10, n 20           +1.6   +1.6   +1.5   +1.5   +1.3   +1.4   +1.5   +1.7   +1.7   +1.53   1.54
+  heat1d m 80, n 100          +0.6   +0.6   +0.5   +0.6   +0.4   +0.4   +0.6   +0.8   +0.8   +0.59   0.61
+  the scale height at which kalast's mean difference is nought, between the two runs: 0.065 m
+latitude 60: local time    20:30  21:30  22:30  23:31  00:30  01:31  02:30  03:31  04:30    mean    rms
+  Diviner, regolith           94.5   92.2   89.9   88.5   87.0   85.9   84.4   83.0   82.3
+  kalast, table A1 (H 0.06)   +0.8   +0.5   +0.7   +0.4   +0.5   +0.4   +0.9   +1.4   +1.3   +0.76   0.83
+  kalast, H 0.07              -0.0   -0.4   -0.2   -0.5   -0.4   -0.5   -0.0   +0.5   +0.4   -0.13   0.37
+  kalast, H 0.05              +1.8   +1.5   +1.7   +1.5   +1.5   +1.4   +1.9   +2.4   +2.2   +1.77   1.80
+  kalast, H 0.08              -0.7   -1.1   -0.9   -1.2   -1.1   -1.2   -0.7   -0.2   -0.4   -0.84   0.91
+  kalast, Ks -20 %            -0.8   -1.0   -0.7   -0.9   -0.8   -0.8   -0.3   +0.3   +0.2   -0.53   0.70
+  kalast, Ks +20 %            +2.1   +1.6   +1.8   +1.5   +1.5   +1.3   +1.8   +2.3   +2.1   +1.77   1.79
+  kalast, Kd -20 %            -0.6   -1.0   -0.8   -1.1   -1.1   -1.3   -0.8   -0.3   -0.5   -0.84   0.90
+  kalast, Kd +20 %            +2.0   +1.7   +2.0   +1.8   +1.9   +1.8   +2.3   +2.8   +2.7   +2.12   2.16
+  heat1d as it comes          -0.4   -0.7   -0.5   -0.7   -0.7   -0.7   -0.2   +0.3   +0.2   -0.39   0.53
+  heat1d m 10, n 20           +1.6   +1.3   +1.5   +1.2   +1.3   +1.2   +1.7   +2.2   +2.0   +1.54   1.58
+  heat1d m 80, n 100          +0.9   +0.5   +0.8   +0.5   +0.6   +0.5   +1.0   +1.5   +1.3   +0.84   0.90
+  the scale height at which kalast's mean difference is nought, between the two runs: 0.069 m
+
+6. THE NIGHT AND THE DAY AGAINST DIVINER'S CUMULATIVE PRODUCT (Williams et al. 2017: the median over longitude of the tiles within 1 deg of each latitude)
+
+latitude 0: 1672 tiles a quarter of an hour (median)
+  night 19:00 to 05:00, bolometric                : Diviner 102.64 K on average; kalast less Diviner -1.03 (rms 1.05), with H 0.07 -2.07; the tiles' 16th to 84th percentile 2.1 K wide
+  night 19:00 to 05:00, channel 6 (13 to 23 um)   : Diviner 104.46 K on average; kalast less Diviner -2.85 (rms 2.86), with H 0.07 -3.89; the tiles' 16th to 84th percentile 2.6 K wide
+  night 19:00 to 05:00, channel 7 (25 to 41 um)   : Diviner 102.13 K on average; kalast less Diviner -0.52 (rms 0.55), with H 0.07 -1.56; the tiles' 16th to 84th percentile 1.9 K wide
+  night 19:00 to 05:00, channel 8 (50 to 100 um)  : Diviner 100.56 K on average; kalast less Diviner +1.05 (rms 1.09), with H 0.07 +0.01; the tiles' 16th to 84th percentile 2.0 K wide
+  night 19:00 to 05:00, channel 9 (100 to 400 um) : Diviner 102.14 K on average; kalast less Diviner -0.53 (rms 0.66), with H 0.07 -1.57; the tiles' 16th to 84th percentile 2.7 K wide
+  midnight (23:45 to 00:15) : Diviner bolometric 101.49, kalast 100.25 (-1.24)
+  04:30 to 05:30            : Diviner bolometric  95.21, kalast  94.53 (-0.68)
+  noon (11:45 to 12:15)     : Diviner bolometric 390.77, kalast 385.14 (-5.64)
+  09:00                     : Diviner bolometric 351.86, kalast 345.75 (-6.11)
+  15:00                     : Diviner bolometric 353.33, kalast 347.83 (-5.50)
+  the day's maximum: Diviner bolometric 391.03 K, kalast 385.19 K
+latitude 30: 1816 tiles a quarter of an hour (median)
+  night 19:00 to 05:00, bolometric                : Diviner 100.21 K on average; kalast less Diviner -1.19 (rms 1.22), with H 0.07 -2.20; the tiles' 16th to 84th percentile 2.3 K wide
+  night 19:00 to 05:00, channel 6 (13 to 23 um)   : Diviner 102.05 K on average; kalast less Diviner -3.03 (rms 3.04), with H 0.07 -4.04; the tiles' 16th to 84th percentile 2.8 K wide
+  night 19:00 to 05:00, channel 7 (25 to 41 um)   : Diviner  99.81 K on average; kalast less Diviner -0.79 (rms 0.81), with H 0.07 -1.79; the tiles' 16th to 84th percentile 2.1 K wide
+  night 19:00 to 05:00, channel 8 (50 to 100 um)  : Diviner  98.16 K on average; kalast less Diviner +0.86 (rms 0.90), with H 0.07 -0.15; the tiles' 16th to 84th percentile 2.1 K wide
+  night 19:00 to 05:00, channel 9 (100 to 400 um) : Diviner  99.62 K on average; kalast less Diviner -0.60 (rms 0.73), with H 0.07 -1.60; the tiles' 16th to 84th percentile 2.7 K wide
+  midnight (23:45 to 00:15) : Diviner bolometric  99.08, kalast  97.70 (-1.38)
+  04:30 to 05:30            : Diviner bolometric  92.85, kalast  92.13 (-0.71)
+  noon (11:45 to 12:15)     : Diviner bolometric 372.85, kalast 369.56 (-3.30)
+  09:00                     : Diviner bolometric 338.49, kalast 329.65 (-8.84)
+  15:00                     : Diviner bolometric 338.08, kalast 331.79 (-6.29)
+  the day's maximum: Diviner bolometric 373.41 K, kalast 369.62 K
+latitude 60: 2196 tiles a quarter of an hour (median)
+  night 19:00 to 05:00, bolometric                : Diviner  90.06 K on average; kalast less Diviner -0.68 (rms 0.77), with H 0.07 -1.56; the tiles' 16th to 84th percentile 3.8 K wide
+  night 19:00 to 05:00, channel 6 (13 to 23 um)   : Diviner  92.47 K on average; kalast less Diviner -3.09 (rms 3.13), with H 0.07 -3.97; the tiles' 16th to 84th percentile 4.8 K wide
+  night 19:00 to 05:00, channel 7 (25 to 41 um)   : Diviner  90.18 K on average; kalast less Diviner -0.80 (rms 0.83), with H 0.07 -1.68; the tiles' 16th to 84th percentile 3.6 K wide
+  night 19:00 to 05:00, channel 8 (50 to 100 um)  : Diviner  88.67 K on average; kalast less Diviner +0.71 (rms 0.76), with H 0.07 -0.17; the tiles' 16th to 84th percentile 3.4 K wide
+  night 19:00 to 05:00, channel 9 (100 to 400 um) : Diviner  90.24 K on average; kalast less Diviner -0.86 (rms 0.92), with H 0.07 -1.74; the tiles' 16th to 84th percentile 3.8 K wide
+  midnight (23:45 to 00:15) : Diviner bolometric  89.03, kalast  88.19 (-0.84)
+  04:30 to 05:30            : Diviner bolometric  83.45, kalast  83.21 (-0.24)
+  noon (11:45 to 12:15)     : Diviner bolometric 316.77, kalast 308.48 (-8.29)
+  09:00                     : Diviner bolometric 288.99, kalast 271.53 (-17.45)
+  15:00                     : Diviner bolometric 289.28, kalast 273.92 (-15.35)
+  the day's maximum: Diviner bolometric 317.88 K, kalast 308.54 K
+
+7. WHICH TEMPERATURE IS COMPARED. Above, kalast's surface temperature is set beside Diviner's as it is, as Hayne et al. (2017) and heat1d do.
+   Diviner's are brightness temperatures: a grey surface of emissivity 0.95 at temperature T has the bolometric brightness temperature 0.95**0.25 T = 0.9873 T.
+
+latitude 0: regolith points, kalast less Diviner; table A1: as it is +0.71, as a brightness temperature -0.57; H 0.05: as it is +1.89, as a brightness temperature +0.59; H 0.07: as it is -0.33, as a brightness temperature -1.60; the H of no mean difference, as a brightness temperature: 0.055 m
+   bolometric, 19:00 to 05:00: as it is -1.03, as a brightness temperature -2.32; noon: as it is -5.64, as a brightness temperature -10.54 (kalast 385.1 K, as a brightness temperature 380.2, Diviner 390.8)
+latitude 30: regolith points, kalast less Diviner; table A1: as it is +0.48, as a brightness temperature -0.77; H 0.05: as it is +1.62, as a brightness temperature +0.36; H 0.07: as it is -0.53, as a brightness temperature -1.77; the H of no mean difference, as a brightness temperature: 0.053 m
+   bolometric, 19:00 to 05:00: as it is -1.19, as a brightness temperature -2.45; noon: as it is -3.30, as a brightness temperature -8.01 (kalast 369.6 K, as a brightness temperature 364.8, Diviner 372.9)
+latitude 60: regolith points, kalast less Diviner; table A1: as it is +0.76, as a brightness temperature -0.37; H 0.05: as it is +1.77, as a brightness temperature +0.63; H 0.07: as it is -0.13, as a brightness temperature -1.25; the H of no mean difference, as a brightness temperature: 0.056 m
+   bolometric, 19:00 to 05:00: as it is -0.68, as a brightness temperature -1.82; noon: as it is -8.29, as a brightness temperature -12.22 (kalast 308.5 K, as a brightness temperature 304.5, Diviner 316.8)

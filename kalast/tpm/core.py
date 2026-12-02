@@ -16,6 +16,7 @@ from kalast._rs.tpm.core import (  # noqa
     columns,
     solar_bc,
     flux_bc,
+    insolation,
     bottom_flux,
     bottom_adiabatic,
     heat_conduction,

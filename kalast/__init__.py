@@ -15,6 +15,8 @@ from kalast import (  # noqa
     # typing,
 )
 
+from kalast.util import FLOAT_BITS, Float  # noqa: E402
+
 # Tidied away rather than deleted outright, because whether it is bound here
 # depends on how the bindings arrived. Importing the installed extension binds
 # `_rs` on this package as a side effect of the submodule load; a Rust front
@@ -23,6 +25,8 @@ from kalast import (  # noqa
 globals().pop("_rs", None)  # noqa
 
 __all__ = [
+    "FLOAT_BITS",
+    "Float",
     "app",
     "astro",
     "entity",

@@ -232,7 +232,7 @@ impl GpuTpm {
 /// Pass `context` to share a device with `GpuRadiance`.
 #[pyo3::pyclass(name = "GpuStepper", module = "kalast._rs.tpm.gpu")]
 pub struct GpuStepper {
-    inner: crate::tpm::gpu_stepper::GpuStepper,
+    pub(crate) inner: crate::tpm::gpu_stepper::GpuStepper,
 }
 
 /// `prop` as the core reads it, for the length of `with`: a `Ground`'s
@@ -377,6 +377,18 @@ impl GpuStepper {
         self.inner.step_sun(sun_pos, au, dt).map_err(crate::tpm::core::py::value_error)
     }
 
+    /// The sunlight each facet absorbs, `S (1 - A) cos(i) lit / r**2`, written where a step reads it, without
+    /// the step: `step_sun`'s first half, for `GpuExchange.exchange` to add to before `step_flux`.
+    fn insolate(&mut self, sun_pos: [f32; 3], au: f32) -> PyResult<()> {
+        self.inner.insolate(sun_pos, au).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// One step of `dt` (s) from the fluxes already on the GPU: those `insolate` wrote, with what
+    /// `GpuExchange.exchange` added. Does not block.
+    fn step_flux(&mut self, dt: crate::Float) -> PyResult<()> {
+        self.inner.step_flux(dt).map_err(crate::tpm::core::py::value_error)
+    }
+
     /// Forget the steps before: BDF2 starts again with a backward-Euler
     /// step. `upload` does it.
     fn reset(&mut self) {
@@ -386,6 +398,183 @@ impl GpuStepper {
     fn __repr__(&self) -> String {
         let (layers, facets) = self.inner.dim();
         format!("GpuStepper('{}', {layers} layers, {facets} facets)", self.inner.scheme().name())
+    }
+}
+
+/// Roughness in the boundary condition on the GPU: the twin of `kalast.tpm.roughness.CraterColumns`.
+///
+/// ```python
+/// craters = roughness.CraterColumns(normals, gamma_deg=180.0, density=0.5, rings=4)
+/// ctx = GpuContext()
+/// flat = GpuStepper(ground, layers, facets, dz, scheme="bdf2", context=ctx)        # the facets' flat parts
+/// gpu = GpuCraterColumns(craters, ground, layers, dz, scheme="bdf2", context=ctx)  # their craters' elements
+/// gpu.upload(core.columns(layers, craters.columns, t0))
+/// for _ in range(steps):
+///     flat.step_sun(sun_pos, au, dt)
+///     gpu.step_sun(sun, flux, dt)          # sun: the direction (body frame), flux: W/m2 at the body
+/// seen = gpu.radiance(observer, flat, wavelength=10e-6)
+/// ```
+///
+/// Before each step a pass reads the elements' surfaces where the stepper keeps them and writes what each
+/// element absorbs where it reads it: nothing crosses to the host. Within 3e-5 of the CPU's `absorbed`, and
+/// 0.002 K of the CPU's columns after a turn, by every scheme.
+#[pyo3::pyclass(unsendable, name = "GpuCraterColumns", module = "kalast._rs.tpm.gpu")]
+pub struct GpuCraterColumns {
+    pub(crate) inner: crate::tpm::gpu_craters::GpuCraterColumns,
+}
+
+#[pyo3::pymethods]
+impl GpuCraterColumns {
+    /// The columns of `craters`' elements, `layers` deep and `dz` (m) apart, each with its facet's column of
+    /// `prop` (`Properties`, or a `Ground` of the facets), stepped by `scheme`.
+    #[new]
+    #[pyo3(signature = (craters, prop: "Properties | Ground", layers, dz, scheme="explicit", stages=1,
+                        newton_threshold=None, newton_iterations=None, context=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        craters: PyRef<'_, crate::tpm::craters::py::CraterColumns>,
+        prop: &Bound<'_, PyAny>,
+        layers: usize,
+        dz: crate::Float,
+        scheme: &str,
+        stages: usize,
+        newton_threshold: Option<crate::Float>,
+        newton_iterations: Option<usize>,
+        context: Option<GpuContext>,
+    ) -> PyResult<Self> {
+        use crate::tpm::core::Newton;
+        let value_error = crate::tpm::core::py::value_error;
+        let scheme = crate::tpm::stepper::Scheme::named(scheme, stages).map_err(value_error)?;
+        let newton = Newton { threshold: newton_threshold.unwrap_or(Newton::default().threshold), iterations: newton_iterations.unwrap_or(100) };
+        let ctx = match context {
+            Some(c) => c.inner,
+            None => crate::gpu::Context::new().map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+        };
+        with_thermal(prop, |thermal| crate::tpm::gpu_craters::GpuCraterColumns::new(ctx, &craters.inner, layers, dz, thermal, scheme, newton))
+            .map(|inner| Self { inner })
+    }
+
+    /// The elements' columns, `facets * elements`.
+    #[getter]
+    fn columns(&self) -> usize {
+        self.inner.craters().columns()
+    }
+
+    /// The elements' temperatures, `(layers, columns)` as `core.columns` makes them.
+    fn upload(&mut self, t: numpy::PyReadonlyArray2<'_, crate::Float>) -> PyResult<()> {
+        self.inner.upload(t.as_array()).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The elements' temperatures, `(layers, columns)`. Blocks on a readback.
+    fn download<'py>(&self, py: Python<'py>) -> pyo3::Bound<'py, numpy::PyArray2<crate::Float>> {
+        self.inner.download().into_pyarray(py)
+    }
+
+    /// The heat flow that enters the base of every column from below (W/m2).
+    fn set_bottom_flux(&mut self, q: crate::Float) -> PyResult<()> {
+        self.inner.stepper().set_bottom_flux(q).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// Each facet's lit fraction: the shadows cast on it by the body and by others. 1 by default.
+    fn set_lit(&mut self, lit: numpy::PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+        self.inner.set_lit(lit.as_slice()?).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What other facets send to each facet, as `exchange.absorbed` gives it to a flat facet (W/m2): both
+    /// arrays, or neither to send nothing.
+    #[pyo3(signature = (scattered=None, thermal=None))]
+    fn set_incoming(&mut self, scattered: Option<numpy::PyReadonlyArray1<'_, f32>>, thermal: Option<numpy::PyReadonlyArray1<'_, f32>>) -> PyResult<()> {
+        let value_error = crate::tpm::core::py::value_error;
+        match (scattered, thermal) {
+            (None, None) => self.inner.set_incoming(None).map_err(value_error),
+            (Some(s), Some(t)) => self.inner.set_incoming(Some((s.as_slice()?, t.as_slice()?))).map_err(value_error),
+            _ => Err(pyo3::exceptions::PyValueError::new_err("both of scattered and thermal, or neither")),
+        }
+    }
+
+    /// One step of `dt` (s): what each element absorbs from the sunlight `flux` (W/m2 at the body) in the
+    /// direction `sun` (the body's frame) and from its crater, then the columns. Does not block.
+    fn step_sun(&mut self, sun: [f32; 3], flux: f32, dt: crate::Float) -> PyResult<()> {
+        self.inner.step_sun(sun, flux, dt).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each element absorbs (W/m2), `(columns,)`, for the surfaces as they stand: for a comparison with
+    /// `CraterColumns.absorbed`. Blocks on a readback.
+    fn absorbed<'py>(&mut self, py: Python<'py>, sun: [f32; 3], flux: f32) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let out = self.inner.absorbed(sun, flux).map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+
+    /// What each facet sends toward the observer in the direction `observer` (the body's frame), per unit of
+    /// its area, `(facets,)`: `CraterColumns.radiance`, the flat parts read from `flat`, a `GpuStepper` of the
+    /// facets on the same context. At `wavelength` (m), or over all wavelengths for `None`. Blocks.
+    #[pyo3(signature = (observer, flat, wavelength=None))]
+    fn radiance<'py>(&self, py: Python<'py>, observer: [f32; 3], flat: PyRef<'_, GpuStepper>, wavelength: Option<f32>) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let out = self.inner.radiance(observer, &flat.inner, wavelength).map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+
+    /// Forget the steps before: BDF2 starts again with a backward-Euler step.
+    fn reset(&mut self) {
+        self.inner.stepper().reset();
+    }
+
+    fn __repr__(&self) -> String {
+        let c = self.inner.craters();
+        format!("GpuCraterColumns({} facets, {} elements a crater)", c.facets(), c.elements())
+    }
+}
+
+/// Kuehrt's roughness correction on the GPU: the twin of `kalast.tpm.roughness.Crater`, the same quadrature.
+///
+/// ```python
+/// gpu = GpuCrater(Crater(gamma_deg=180.0, density=0.5, wavelength=10.27e-6))
+/// r = gpu.corrections(normals, sun, det)       # one a facet, as Crater.corrections
+/// ```
+///
+/// Within 1e-4 of the CPU's correction, incidence to 85 degrees and emission to 75, but where a node of the
+/// quadrature lies on the rim's shadow to within the rounding: lit on one side and dark on the other, it moves the
+/// correction by its share of the integral, up to a thousandth at 32 by 32 nodes.
+#[pyo3::pyclass(unsendable, name = "GpuCrater", module = "kalast._rs.tpm.gpu")]
+pub struct GpuCrater {
+    inner: crate::tpm::gpu_roughness::GpuCrater,
+}
+
+#[pyo3::pymethods]
+impl GpuCrater {
+    #[new]
+    #[pyo3(signature = (crater, context=None))]
+    fn new(crater: PyRef<'_, super::roughness::Crater>, context: Option<GpuContext>) -> PyResult<Self> {
+        let ctx = match context {
+            Some(c) => c.inner,
+            None => crate::gpu::Context::new().map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+        };
+        crate::tpm::gpu_roughness::GpuCrater::new(ctx, crater.inner).map(|inner| Self { inner }).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The correction for each geometry, the three arrays of angles (rad) elementwise: `Crater.correction_many`.
+    fn correction_many<'py>(
+        &self,
+        py: Python<'py>,
+        sun: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+        det: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+        psi: numpy::PyArrayLike1<'_, f64, numpy::AllowTypeChange>,
+    ) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let (s, d, p) = (sun.as_slice()?, det.as_slice()?, psi.as_slice()?);
+        if s.len() != d.len() || s.len() != p.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err("sun, det and psi must be the same length"));
+        }
+        let angles: Vec<[f32; 3]> = (0..s.len()).map(|i| [s[i] as f32, d[i] as f32, p[i] as f32]).collect();
+        let out = self.inner.correction_of_angles(&angles).map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+
+    /// The correction for each facet of `normals` (`(facets, 3)`), the Sun and the detector in the directions
+    /// `sun` and `det` of the normals' frame: `Crater.corrections`.
+    fn corrections<'py>(&self, py: Python<'py>, normals: &Bound<'py, PyAny>, sun: [f32; 3], det: [f32; 3]) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let normals: Vec<[f32; 3]> = crate::tpm::craters::py::rows_of(normals, "normals")?.into_iter().map(|r| r.map(|v| v as f32)).collect();
+        let out = self.inner.corrections(&normals, sun, det).map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
     }
 }
 
@@ -402,7 +591,7 @@ impl GpuStepper {
 /// ```
 #[pyo3::pyclass(name = "GpuRadiance", module = "kalast._rs.tpm.gpu")]
 pub struct GpuRadiance {
-    inner: crate::tpm::radiance::GpuRadiance,
+    pub(crate) inner: crate::tpm::radiance::GpuRadiance,
 }
 
 #[pyo3::pymethods]
@@ -449,11 +638,24 @@ impl GpuRadiance {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
+    /// Read the surfaces straight out of a `GpuStepper` built on the same context. Nothing crosses to the host;
+    /// `compute`'s `front` is then ignored.
+    fn bind_stepper(&mut self, stepper: PyRef<'_, GpuStepper>) -> PyResult<()> {
+        self.inner.bind_stepper(&stepper.inner).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     /// Upload surface temperatures, one per facet. For a CPU-stepped model.
     fn set_temperatures(&mut self, t: numpy::PyReadonlyArray1<'_, f32>) -> PyResult<()> {
         self.inner
             .set_temperatures(t.as_slice()?)
             .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    /// The radiance computed where it stays, on the GPU, for the thermal image (`sim.request_thermal_image`):
+    /// `compute` without the readback. Does not block.
+    #[pyo3(signature = (front=0))]
+    fn run(&self, front: usize) {
+        self.inner.run(front);
     }
 
     /// Radiance per facet and band, `(n_facets, n_bands)`.
@@ -472,6 +674,99 @@ impl GpuRadiance {
         numpy::PyArray1::from_slice(py, &flat)
             .reshape([nf, nb])
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
+/// What each facet sends toward an observer in a band, on the GPU: the twin of `kalast.tpm.radiance.observed`.
+/// The band radiance of each facet's temperature, read where a `GpuRadiance` leaves it, times Kuehrt's correction
+/// where the surface is rough, plus the sunlight the facet reflects in the band. It stays on the GPU for the
+/// thermal image: with the radiance bound to a `GpuStepper`, nothing crosses to the host from the temperatures
+/// to the image.
+///
+/// ```python
+/// rad = GpuRadiance(facets, band.l_table[None].astype("f4"), 30.0, 500.0, context=ctx)
+/// rad.bind_stepper(stepper)
+/// seen = GpuObserved(rad, normals)                    # normals (facets, 3), in the frame of sun and det
+/// seen.bind_stepper(stepper)                          # its lit shares, as sim.shadows_into writes them
+/// seen.set_reflectance(1 - emissivity)
+/// rad.run()
+/// seen.run(sun, det, crater=Crater(...), irradiance=band.solar_irradiance(dau))
+/// sim.request_thermal_image([seen])
+/// ```
+#[pyo3::pyclass(unsendable, name = "GpuObserved", module = "kalast._rs.tpm.gpu")]
+pub struct GpuObserved {
+    pub(crate) inner: crate::tpm::gpu_observe::GpuObserved,
+}
+
+#[pyo3::pymethods]
+impl GpuObserved {
+    /// For the facets of `normals`, `(facets, 3)`, reading band `band` of `radiance`, on its context.
+    #[new]
+    #[pyo3(signature = (radiance, normals, band=0))]
+    fn new(radiance: PyRef<'_, GpuRadiance>, normals: &Bound<'_, PyAny>, band: u32) -> PyResult<Self> {
+        let normals: Vec<[f32; 3]> = crate::tpm::craters::py::rows_of(normals, "normals")?.into_iter().map(|r| r.map(|v| v as f32)).collect();
+        crate::tpm::gpu_observe::GpuObserved::new(&radiance.inner, band, &normals).map(|inner| Self { inner }).map_err(crate::tpm::core::py::value_error)
+    }
+
+    #[getter]
+    fn n_facets(&self) -> u32 {
+        self.inner.n_facets()
+    }
+
+    /// Each facet's lit share, from the host: 1 where fully lit. Without it, and without `bind_stepper`, every
+    /// facet is lit.
+    fn set_lit(&mut self, lit: &Bound<'_, PyAny>) -> PyResult<()> {
+        let lit = crate::tpm::core::py::per_facet(lit, "lit")?;
+        let lit: Vec<f32> = lit.iter().map(|&v| v as f32).collect();
+        self.inner.set_lit(&lit).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// Each facet's lit share read where `stepper` holds it (`set_lit`'s, or the renderer's shadows written by
+    /// `sim.shadows_into`), on the same context: nothing crosses to the host.
+    fn bind_stepper(&mut self, stepper: PyRef<'_, GpuStepper>) -> PyResult<()> {
+        self.inner.bind_stepper(&stepper.inner).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The facets' reflectance in the band, for the sunlight they send back: a number, or one a facet. `1 -
+    /// emissivity` for a grey opaque surface.
+    fn set_reflectance(&mut self, reflectance: &Bound<'_, PyAny>) -> PyResult<()> {
+        let r: Vec<f32> = match reflectance.extract::<f64>() {
+            Ok(x) => vec![x as f32],
+            Err(_) => crate::tpm::core::py::per_facet(reflectance, "reflectance")?.iter().map(|&v| v as f32).collect(),
+        };
+        self.inner.set_reflectance(&r).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each facet sends toward the observer, left on the GPU for the thermal image: `sun` and `det` the
+    /// directions of the Sun and of the observer in the normals' frame; `crater` a rough surface, whose
+    /// correction is applied where the emission angle is under `max_emission_deg` and the incidence under
+    /// `max_incidence_deg`; `irradiance` the Sun's in the band at the body (W/m2,
+    /// `BandRadiance.solar_irradiance(dau)`), 0 for no reflected sunlight. Does not block.
+    #[pyo3(signature = (sun, det, crater=None, irradiance=0.0, max_emission_deg=75.0, max_incidence_deg=85.0))]
+    fn run(&self, sun: [f32; 3], det: [f32; 3], crater: Option<PyRef<'_, super::roughness::Crater>>, irradiance: f32, max_emission_deg: f32, max_incidence_deg: f32) -> PyResult<()> {
+        let crater = crater.map(|c| c.inner);
+        self.inner.run(sun, det, crater.as_ref(), irradiance, (max_emission_deg.to_radians(), max_incidence_deg.to_radians())).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// `run`, read back: one value a facet (W/m2/sr), as `kalast.tpm.radiance.observed` gives them.
+    #[pyo3(signature = (sun, det, crater=None, irradiance=0.0, max_emission_deg=75.0, max_incidence_deg=85.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn compute<'py>(
+        &self,
+        py: Python<'py>,
+        sun: [f32; 3],
+        det: [f32; 3],
+        crater: Option<PyRef<'_, super::roughness::Crater>>,
+        irradiance: f32,
+        max_emission_deg: f32,
+        max_incidence_deg: f32,
+    ) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let crater = crater.map(|c| c.inner);
+        let out = self
+            .inner
+            .compute(sun, det, crater.as_ref(), irradiance, (max_emission_deg.to_radians(), max_incidence_deg.to_radians()))
+            .map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
     }
 }
 
@@ -543,6 +838,35 @@ impl GpuExchange {
             )
             .map_err(value_error)?;
         Ok((numpy::PyArray1::from_vec(py, got.scattered), numpy::PyArray1::from_vec(py, got.thermal)))
+    }
+
+    /// The exchange inside the GPU's stepping loop, nothing crossing to the host: each body's sunlight (what
+    /// its stepper's `insolate` wrote) and surface temperatures gathered, the reflections followed, and what each
+    /// facet absorbs added to its stepper's flux, for `step_flux`. `steppers` are the bodies' `GpuStepper`s in
+    /// the order of the exchange's facets, all on its context; `craters`, as long, a body's
+    /// `GpuCraterColumns` or `None`, which are given it as what other facets send.
+    ///
+    /// ```python
+    /// for gpu, sun in zip(steppers, suns):
+    ///     gpu.insolate(sun, au)
+    /// exchange.exchange(steppers)
+    /// for gpu in steppers:
+    ///     gpu.step_flux(dt)
+    /// ```
+    #[pyo3(signature = (steppers, craters=None, bounces=0, tolerance=1.0e-6))]
+    fn exchange(&self, steppers: Vec<Bound<'_, GpuStepper>>, craters: Option<Vec<Option<Bound<'_, GpuCraterColumns>>>>, bounces: usize, tolerance: crate::Float) -> PyResult<()> {
+        let craters = craters.unwrap_or_else(|| steppers.iter().map(|_| None).collect());
+        if craters.len() != steppers.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("{} craters for {} steppers: one or None a body", craters.len(), steppers.len())));
+        }
+        let mut s: Vec<PyRefMut<'_, GpuStepper>> = steppers.iter().map(|b| b.try_borrow_mut()).collect::<Result<_, _>>()?;
+        let mut c: Vec<Option<PyRefMut<'_, GpuCraterColumns>>> = craters.iter().map(|b| b.as_ref().map(|b| b.try_borrow_mut()).transpose()).collect::<Result<_, _>>()?;
+        let mut bodies: Vec<crate::tpm::gpu_exchange::Body<'_>> = s
+            .iter_mut()
+            .zip(c.iter_mut())
+            .map(|(s, c)| crate::tpm::gpu_exchange::Body { stepper: &mut s.inner, craters: c.as_mut().map(|c| &mut c.inner) })
+            .collect();
+        self.inner.exchange(&mut bodies, crate::tpm::exchange::Bounces { most: bounces, tolerance }).map_err(crate::tpm::core::py::value_error)
     }
 
     /// The passes `absorbed` takes for these `bounces` and `tolerance`.

@@ -18,6 +18,7 @@ _SUBMODULES = (
     "routine",
     "radiance",
     "exchange",
+    "roughness",
     #
     "nonuniform",
     "explicit",

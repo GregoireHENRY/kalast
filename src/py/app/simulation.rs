@@ -1,7 +1,6 @@
-use glam::Mat4;
 use pyo3::prelude::*;
 
-use crate::Float;
+use crate::{Float, Mat4};
 
 #[pyclass(from_py_object, unsendable)]
 #[derive(Clone)]
@@ -450,6 +449,116 @@ impl Simulation {
         let sim = self_.inner.borrow();
         let v = sim.facet_shadow(body)?;
         Some(numpy::PyArray1::from_slice(py, v))
+    }
+
+    /// The GPU the window draws with, as a `GpuContext` for the thermal model's GPU parts. Built on it, a
+    /// `GpuStepper`, a `GpuExchange` or a `GpuCraterColumns` runs where the renderer's results are, and
+    /// `shadows_into` feeds it the shadows without a readback. Once the window is open: after the first `step()`.
+    /// In the browser, the only GPU a script has.
+    fn gpu_context(&self) -> PyResult<crate::py::tpm::gpu::GpuContext> {
+        self.inner
+            .borrow()
+            .gpu
+            .clone()
+            .map(|inner| crate::py::tpm::gpu::GpuContext { inner })
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("the window is not open yet: after the first step()"))
+    }
+
+    /// Write `body`'s per-facet lit fractions into `target` every frame the window draws, on the GPU, nothing
+    /// read back: what `target.set_lit` would be given, 1 wholly lit, from the shadows `config.shadows.method`
+    /// draws, maps or rays, with the Sun a disc as `light.sun_as_point` says. `target` is a `GpuStepper` or a
+    /// `GpuCraterColumns` of that body's facets, built on `gpu_context()`; a body can feed several. `None` stops
+    /// them for that body.
+    ///
+    /// ```python
+    /// ctx = sim.gpu_context()
+    /// gpu = GpuStepper(ground, layers, facets, dz, scheme="bdf2", context=ctx)
+    /// sim.shadows_into(0, gpu)
+    /// while app.running:
+    ///     ...                                   # pose the bodies, move the Sun
+    ///     app.step()                            # the frame drawn, the shadows written into gpu's
+    ///     gpu.step_sun(sun_pos, au, dt)         # nothing crosses to the host
+    /// ```
+    #[pyo3(signature = (body, target=None))]
+    fn shadows_into(&mut self, body: usize, target: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let mut sim = self.inner.borrow_mut();
+        if body >= sim.bodies.len() {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!("no body {body}: {} loaded", sim.bodies.len())));
+        }
+        let Some(target) = target.filter(|t| !t.is_none()) else {
+            sim.facet_lit_targets.retain(|(b, _)| *b != body);
+            return Ok(());
+        };
+        let gpu = sim.gpu.clone().ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("the window is not open yet: after the first step()"))?;
+        let (ctx, buffer, facets) = if let Ok(s) = target.extract::<PyRef<'_, crate::py::tpm::gpu::GpuStepper>>() {
+            (s.inner.context().clone(), s.inner.lit_buffer().clone(), s.inner.dim().1)
+        } else if let Ok(c) = target.extract::<PyRef<'_, crate::py::tpm::gpu::GpuCraterColumns>>() {
+            (c.inner.context().clone(), c.inner.lit_buffer().clone(), c.inner.craters().facets())
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err("the shadows go into a GpuStepper or a GpuCraterColumns"));
+        };
+        if !std::sync::Arc::ptr_eq(&ctx, &gpu) {
+            return Err(pyo3::exceptions::PyValueError::new_err("built on another GPU: build it with context=sim.gpu_context()"));
+        }
+        let n = sim.bodies[body].mesh.as_ref().map_or(0, |m| m.borrow().facets.len());
+        if facets != n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("{facets} facets for body {body}'s {n}")));
+        }
+        sim.facet_lit_targets.push((body, buffer));
+        Ok(())
+    }
+
+    /// Ask for this frame's thermal image: each pixel the radiance of the facet it sees, through the camera, from
+    /// the same render as `facet_id`, on the GPU. `radiance` is each facet's of every body as a pixel sees it (a
+    /// Lambertian facet's `L`, W/m2/sr), one value a facet in the bodies' order, or one `GpuRadiance` a body on
+    /// `gpu_context()`, `run()` beforehand, its value at `band` used: nothing then crosses to the GPU. Or one
+    /// `GpuObserved` a body, `run(...)` beforehand: the same with a rough surface's correction and the sunlight
+    /// the facets reflect in the band. `distance` is the observer's, for an orthographic camera's flux. Read
+    /// with `thermal_image` after the step. Flat meshes only, as the facet-id pass.
+    #[pyo3(signature = (radiance, band=0, distance=0.0))]
+    fn request_thermal_image(&mut self, radiance: &Bound<'_, PyAny>, band: u32, distance: f64) -> PyResult<()> {
+        use crate::app::simulation::{ThermalImageRequest, ThermalSource};
+        let mut sim = self.inner.borrow_mut();
+        let source = if let Ok(list) = radiance.extract::<Vec<PyRef<'_, crate::py::tpm::gpu::GpuRadiance>>>() {
+            let gpu = sim.gpu.clone().ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("the window is not open yet: after the first step()"))?;
+            let mut parts = Vec::with_capacity(list.len());
+            for r in &list {
+                if !std::sync::Arc::ptr_eq(r.inner.context(), &gpu) {
+                    return Err(pyo3::exceptions::PyValueError::new_err("a GpuRadiance on another GPU: build it with context=sim.gpu_context()"));
+                }
+                parts.push((r.inner.out_buffer().clone(), r.inner.n_facets(), r.inner.n_bands()));
+            }
+            ThermalSource::Gpu { parts, band }
+        } else if let Ok(list) = radiance.extract::<Vec<PyRef<'_, crate::py::tpm::gpu::GpuObserved>>>() {
+            let gpu = sim.gpu.clone().ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("the window is not open yet: after the first step()"))?;
+            let mut parts = Vec::with_capacity(list.len());
+            for r in &list {
+                if !std::sync::Arc::ptr_eq(r.inner.context(), &gpu) {
+                    return Err(pyo3::exceptions::PyValueError::new_err("a GpuObserved on another GPU: build its GpuRadiance with context=sim.gpu_context()"));
+                }
+                parts.push((r.inner.out_buffer().clone(), r.inner.n_facets(), 1));
+            }
+            ThermalSource::Gpu { parts, band: 0 }
+        } else {
+            let v = crate::tpm::core::py::per_facet(radiance, "radiance")?;
+            ThermalSource::Host(v.iter().map(|&x| x as f32).collect())
+        };
+        sim.thermal_image_request = Some(ThermalImageRequest { source, distance });
+        Ok(())
+    }
+
+    /// `(image, flux)` from the last `request_thermal_image`, or `None`: `image` `(height, width)`, row 0 at the
+    /// top, each pixel the radiance it sees (0 where nothing is drawn); `flux` the image's at the camera, each
+    /// pixel's radiance times its solid angle (an orthographic camera's: times its area over `distance**2`). The CPU's
+    /// twin is `kalast._rs.tpm.radiance.thermal_image`.
+    #[allow(clippy::type_complexity)]
+    fn thermal_image<'py>(&self, py: Python<'py>) -> PyResult<Option<(Bound<'py, numpy::PyArray2<f32>>, f64)>> {
+        let sim = self.inner.borrow();
+        let Some((pixels, w, h, flux)) = sim.thermal_image_result.as_ref() else {
+            return Ok(None);
+        };
+        let a = ndarray::Array2::from_shape_vec((*h as usize, *w as usize), pixels.clone()).map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Some((numpy::IntoPyArray::into_pyarray(a, py), *flux)))
     }
 
     /// Milliseconds each GPU pass took, by name.

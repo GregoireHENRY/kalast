@@ -1,4 +1,20 @@
 use crate::Mat4;
+
+/// Where a thermal image's radiance comes from: given from the host, one value a facet of every body in the facet-id
+/// pass's order, or each body's `GpuRadiance` on the window's GPU, `n_bands` values a facet, the one at `band` used.
+#[derive(Debug)]
+pub enum ThermalSource {
+    Host(Vec<f32>),
+    Gpu { parts: Vec<(wgpu::Buffer, u32, u32)>, band: u32 },
+}
+
+#[derive(Debug)]
+pub struct ThermalImageRequest {
+    pub source: ThermalSource,
+    /// The observer's distance, for an orthographic camera's flux (its pixels are areas, not solid angles).
+    pub distance: f64,
+}
+
 #[derive(Debug)]
 pub struct Simulation {
     /// How this simulation is shaded, shadowed, labelled and exported.
@@ -29,6 +45,12 @@ pub struct Simulation {
     /// queried this frame. Written after the render pass, which is the first
     /// moment the shadow map reflects this frame's geometry.
     pub facet_shadow_result: Vec<Vec<f32>>,
+    /// Buffers of the thermal model's GPU parts that a body's per-facet lit fractions are written into every
+    /// frame, on the GPU, nothing read back (`sim.shadows_into`): `(body, buffer)`.
+    pub facet_lit_targets: Vec<(usize, wgpu::Buffer)>,
+    /// The device and queue the window draws with, once it is open: for the thermal model's GPU parts to run
+    /// where the renderer's results are (`sim.gpu_context()`).
+    pub gpu: Option<std::sync::Arc<crate::gpu::Context>>,
 
     /// One-off request for the camera-view facet index map. Never a
     /// per-frame config flag: it costs a second geometry pass and a blocking
@@ -38,6 +60,12 @@ pub struct Simulation {
     /// `(pixels, offsets, width, height)` from the last request. Pixels hold
     /// `1 + offset[body] + facet`, or 0 where no facet was drawn.
     pub facet_id_result: Option<(Vec<u32>, Vec<u32>, u32, u32)>,
+
+    /// The thermal image asked for this frame (`sim.request_thermal_image`): the radiance of each facet of every
+    /// body, and the observer's distance for an orthographic camera's flux.
+    pub thermal_image_request: Option<ThermalImageRequest>,
+    /// The image drawn, `(radiance a pixel, width, height, flux at the camera)`.
+    pub thermal_image_result: Option<(Vec<f32>, u32, u32, f64)>,
 
     /// Pending pick: the pixel to read the facet id at. The same second
     /// geometry pass as `facet_id_request`, reading back one texel instead of
@@ -231,9 +259,13 @@ impl Simulation {
 
             facet_shadow_request: None,
             facet_shadow_result: vec![],
+            facet_lit_targets: Vec::new(),
+            gpu: None,
 
             facet_id_request: false,
             facet_id_result: None,
+            thermal_image_request: None,
+            thermal_image_result: None,
 
             facet_pick_request: None,
             facet_pick_result: None,
@@ -498,6 +530,8 @@ impl Simulation {
         self.export_once = false;
         self.facet_shadow_request = None;
         self.facet_shadow_result.clear();
+        // Another script's bodies: its own buffers, if any.
+        self.facet_lit_targets.clear();
         self.facet_id_request = false;
         self.facet_id_result = None;
         self.facet_pick_request = None;
@@ -2104,4 +2138,38 @@ pub struct ReferenceImage {
     pub mean: Vec<f32>,
     /// A pixel's standard error, its largest channel's.
     pub error: Vec<f32>,
+}
+
+/// A thermal image's flux at the camera: each pixel's radiance times its solid angle, as `tpm::observe::image`
+/// takes it; for an orthographic camera, times its area over `distance` squared (0 for none: the sum of radiance
+/// times area, W/sr).
+pub fn image_flux(pixels: &[f32], width: u32, height: u32, projection: &crate::app::frame::Projection, distance: f64) -> f64 {
+    if width == 0 || height == 0 {
+        return 0.0;
+    }
+    match projection.pixel_area(height) {
+        Some(area) => {
+            let sum: f64 = pixels.iter().map(|&v| v as f64).sum();
+            let scale = if distance > 0.0 { 1.0 / (distance * distance) } else { 1.0 };
+            sum * area as f64 * scale
+        }
+        None => {
+            let t = (projection.half_fovy() as f64).tan();
+            let aspect = width as f64 / height as f64;
+            let step = 2.0 * t / height as f64;
+            let mut sum = 0.0;
+            for j in 0..height {
+                let y = (1.0 - 2.0 * (j as f64 + 0.5) / height as f64) * t;
+                for i in 0..width {
+                    let v = pixels[(j * width + i) as usize] as f64;
+                    if v != 0.0 {
+                        let x = (2.0 * (i as f64 + 0.5) / width as f64 - 1.0) * aspect * t;
+                        let cos = 1.0 / (1.0 + x * x + y * y).sqrt();
+                        sum += v * step * step * cos * cos * cos;
+                    }
+                }
+            }
+            sum
+        }
+    }
 }

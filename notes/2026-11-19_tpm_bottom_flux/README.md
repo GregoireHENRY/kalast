@@ -33,9 +33,14 @@ the conductivity between them. `Q_b = 0` is the adiabatic bottom that kalast had
 
 - The lunar case of Hayne et al. (2017) needs k(T) and c(T) as well (E9). It is the verification
   case P1.25 of the paper's plan.
-- No example uses it yet.
+  **Since:** E9 done on 22 November (`notes/2026-11-22_tpm_stepper/`), the lunar case run on 23 November
+  (`notes/2026-11-23_moon_hayne/`).
+- No example uses it yet. **Since:** `examples/moon/` (2 December, `notes/2026-12-02_tpm_open_items/`).
 
 ## State of the engine items
+
+**Since (written 2 December 2026):** all of E1 to E13 are done on the CPU and the GPU; the list below is the state on
+19 November. Now: `notes/2026-12-02_status/README.md`, section 2.
 
 E1 done (18 Nov). E4: the solar constant done (19 Nov); Newton's tolerance and the surface gradient
 on graded grids open. **E10 done, CPU and GPU.** Open: E9, E11, E2, E8, E6, E3 and E13 for the

@@ -43,6 +43,8 @@ pub struct FacetIdPass {
     depth_view: wgpu::TextureView,
     width: u32,
     height: u32,
+    /// The thermal image's pass, made when one is first asked for.
+    paint: Option<wgpu::ComputePipeline>,
 }
 
 impl FacetIdPass {
@@ -137,6 +139,7 @@ impl FacetIdPass {
             depth_view,
             width,
             height,
+            paint: None,
         }
     }
 
@@ -188,7 +191,7 @@ impl FacetIdPass {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R32Uint,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let depth = device.create_texture(&wgpu::TextureDescriptor {
@@ -368,6 +371,82 @@ impl FacetIdPass {
         staging.unmap();
 
         (out, offsets)
+    }
+
+    /// The thermal image: the same render, then each pixel given the radiance of the facet it sees,
+    /// `radiance[(id - 1) * stride + band]`, 0 where nothing is drawn, on the GPU; read back as `height` rows of
+    /// `width`. Flat meshes only, as the render.
+    #[allow(clippy::too_many_arguments)]
+    pub fn thermal_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera_bind_group: &wgpu::BindGroup,
+        meshes: &[super::gpu::MeshBuffer],
+        radiance: &wgpu::Buffer,
+        stride: u32,
+        band: u32,
+    ) -> Vec<f32> {
+        use wgpu::util::DeviceExt;
+        let (mut encoder, _) = self.record(device, queue, camera_bind_group, meshes);
+        let total: u32 = meshes.iter().map(|m| m.n_facets()).sum();
+        let (w, h) = (self.width, self.height);
+        let pipeline = self.paint.get_or_insert_with(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("thermal image"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/thermal_image.wgsl").into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("thermal image"),
+                layout: None,
+                module: &module,
+                entry_point: Some("paint"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("thermal image"),
+            contents: bytemuck::cast_slice(&[w, h, stride.max(1), band, total, 0, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let size = 4 * (w as u64) * (h as u64);
+        let image = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thermal image"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thermal image, read"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("thermal image"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: radiance.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: image.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("thermal image"), timestamp_writes: None });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, Some(&bind), &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&image, 0, &read, 0, size);
+        queue.submit(Some(encoder.finish()));
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        let out = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().unwrap()).to_vec();
+        read.unmap();
+        out
     }
 
     /// Offsets stack so every facet of every body has a distinct index.

@@ -51,6 +51,12 @@ step it in time. `Solver(scheme=...)` selects between:
     a fixed dt; change dt and the stored history is discarded and the
     bootstrap repeats.
 
+    That first step is taken with BDF2's own matrix on the temperatures
+    alone, which makes it a backward-Euler step of 2/3 `dt` counted as `dt`:
+    on a column far from balance, kelvins at the first step. It is kept so
+    that this module gives what it gave. `kalast.tpm.core.Stepper("bdf2")`
+    takes a full first step, and is the one to use.
+
 Rule of thumb: `bdf2` for production -- second-order and L-stable, so it
 needs no argument about which boundary condition is in use. `crank-nicolson`
 when accuracy at a given dt is what matters and the surface is flux-driven.
@@ -115,10 +121,18 @@ This module previously held a partial port of multiheats that could not run:
 existed, `flux_bc_implicit` called `bc_up_implicit` with two arguments
 against a seven-argument signature, and no routine actually solved the
 system. Nothing in the repository called any of it.
+
+The numbers are now the Rust core's, `kalast._rs.tpm.nodes.Implicit`: the
+same decomposition, the interior's tridiagonal system eliminated once and
+solved for every facet, which agrees with the `scipy.linalg.solve_banded` it
+replaces to rounding (1e-14 of the temperatures). This module keeps the
+names scripts call. For new work, `kalast.tpm.core.Stepper` steps the
+conservative layered column the same three ways, on the CPU or the GPU.
 """
 
 import numpy
-import scipy.linalg
+
+from kalast._rs.tpm import nodes as _nodes
 
 SCHEMES = ("backward-euler", "crank-nicolson", "bdf2")
 
@@ -161,108 +175,35 @@ class Solver:
         self.z = z
         self.dt = float(dt)
         self.scheme = scheme
-        self.nx = nx = z.size
+        self.nx = z.size
         self.theta = _THETA[scheme]
+        self._rs = _nodes.Implicit(numpy.ascontiguousarray(z), diffusivity, self.dt, scheme=scheme)
 
-        dz = numpy.diff(z)
-        d = numpy.broadcast_to(
-            numpy.asarray(diffusivity, dtype=numpy.float64), (nx,)
-        )
-
-        # Variable-spacing second difference, without dt, valid on 1..nx-2.
-        h_lo, h_hi = dz[:-1], dz[1:]
-        total = h_lo + h_hi
-        self.a = numpy.zeros(nx)
-        self.c = numpy.zeros(nx)
-        self.a[1:-1] = 2.0 * d[1:-1] / (h_lo * total)
-        self.c[1:-1] = 2.0 * d[1:-1] / (h_hi * total)
-
-        # Weight on the new level. For bdf2 the scheme is
-        # (3T^{n+1} - 4T^n + T^{n-1})/(2 dt) = D L(T^{n+1}), i.e. the same
-        # matrix as backward Euler at 2/3 dt with a two-level right-hand side.
-        alpha = self.theta * self.dt
-        self._a_new = alpha * self.a
-        self._c_new = alpha * self.c
-        # Explicit share of the operator, non-zero only for Crank-Nicolson.
-        self._w_old = (1.0 - self.theta) * self.dt if scheme == "crank-nicolson" else 0.0
-
-        self.ab = self._interior_matrix()
-
-        # Response of the interior to a unit surface temperature. Constant, so
-        # this is the one solve that never repeats.
-        rhs_unit = numpy.zeros(nx - 1)
-        rhs_unit[0] = self._a_new[1]
-        self.v = scipy.linalg.solve_banded((1, 1), self.ab, rhs_unit)
-
+        #: The variable-spacing second difference without dt, every node, 0
+        #: at the surface and the base.
+        self.a = self._rs.a
+        self.c = self._rs.c
+        #: The interior's response to a unit surface temperature.
+        self.v = self._rs.v
         # Surface stencil, shared with the explicit path.
         self._twodz = 2.0 * (z[1] - z[0])
 
-        self._prev = None  # BDF2 history
+    @property
+    def _prev(self):
+        """BDF2's history: the profile the last step started from, `(n, nx)`, or None."""
+        h = self._rs.history
+        return None if h is None else h.reshape(-1, self.nx)
 
-    # -- construction ----------------------------------------------------
-
-    def _interior_matrix(self):
-        """Banded interior system over nodes 1..nx-1, `solve_banded((1,1))`.
-
-        The surface node is eliminated (its coupling moves to the right-hand
-        side), so the unknown vector is `[T_1 ... T_{nx-1}]` and the last row
-        is the adiabatic floor `T_{nx-1} - T_{nx-2} = 0`.
-        """
-        nx = self.nx
-        m = nx - 1
-        a, c = self._a_new, self._c_new
-
-        ab = numpy.zeros((3, m))
-        ab[1, :-1] = 1.0 + a[1:-1] + c[1:-1]  # nodes 1..nx-2
-        ab[1, -1] = 1.0  # base row
-        ab[0, 1:] = -c[1:-1]  # upper: node i couples to T[i+1]
-        ab[2, :-2] = -a[2:-1]  # lower: node i couples to T[i-1]
-        ab[2, -2] = -1.0  # base row: T[N] - T[N-1] = 0
-        return ab
-
-    # -- right-hand side -------------------------------------------------
-
-    def _rhs(self, t):
-        """Known part of the interior right-hand side, shape `(nx-1, n)`.
-
-        Excludes the unknown surface temperature, which enters through `v`.
-        """
-        if self.scheme == "bdf2" and self._prev is not None:
-            known = (4.0 * t[:, 1:] - self._prev[:, 1:]) / 3.0
-        else:
-            known = t[:, 1:].copy()
-
-        if self._w_old:  # Crank-Nicolson's explicit half
-            lo, mid, hi = t[:, :-2], t[:, 1:-1], t[:, 2:]
-            known[:, :-1] += self._w_old * (
-                self.a[1:-1] * (lo - mid) + self.c[1:-1] * (hi - mid)
-            )
-
-        known[:, -1] = 0.0  # adiabatic base row
-        return numpy.ascontiguousarray(known.T)
-
-    def _solve_interior(self, t):
-        """`U` in `interior = U + T0 * v`, shape `(nx-1, n)`."""
-        return scipy.linalg.solve_banded((1, 1), self.ab, self._rhs(t))
-
-    # -- stepping --------------------------------------------------------
+    @_prev.setter
+    def _prev(self, value):
+        self._rs.set_history(None if value is None else numpy.asarray(value, dtype=numpy.float64))
 
     def step_dirichlet(self, temperature, surface_temperature):
         """One step with the surface temperature prescribed.
 
         `surface_temperature` is a scalar or one value per facet.
         """
-        t, squeeze = _as_2d(temperature)
-        u = self._solve_interior(t)
-        t0 = numpy.atleast_1d(
-            numpy.asarray(surface_temperature, dtype=numpy.float64)
-        )
-
-        out = numpy.empty_like(t)
-        out[:, 0] = t0
-        out[:, 1:] = (u + self.v[:, None] * t0[None, :]).T
-        self._advance(t)
-        return out[0] if squeeze else out
+        return self._rs.step(temperature, surface=surface_temperature)
 
     def step_radiative(self, temperature, flux, conductivity, se,
                        max_iter=100, threshold=0.1):
@@ -276,33 +217,8 @@ class Solver:
         `threshold` is the Newton convergence tolerance on the surface
         temperature in kelvin, matching `routine.step_surface_newton`.
         """
-        t, squeeze = _as_2d(temperature)
-        u = self._solve_interior(t)
-
-        # R(T0) = flux + H - se T0^4 + G T0, with T1 = u0 + T0 v0 etc.
-        g = conductivity * (-3.0 + 4.0 * self.v[0] - self.v[1]) / self._twodz
-        h = conductivity * (4.0 * u[0] - u[1]) / self._twodz
-
-        t0 = t[:, 0].copy()
-        const = flux + h
-        for _ in range(max_iter):
-            se_t3 = se * t0 * t0 * t0
-            fn = const - se_t3 * t0 + g * t0
-            dfn = -4.0 * se_t3 + g
-            delta = fn / dfn
-            t0 -= delta
-            if numpy.abs(delta).max() < threshold:
-                break
-
-        out = numpy.empty_like(t)
-        out[:, 0] = t0
-        out[:, 1:] = (u + self.v[:, None] * t0[None, :]).T
-        self._advance(t)
-        return out[0] if squeeze else out
-
-    def _advance(self, t):
-        if self.scheme == "bdf2":
-            self._prev = t.copy()
+        return self._rs.step(temperature, flux=flux, se=se, conductivity=conductivity,
+                             threshold=float(threshold), max_iter=int(max_iter))
 
     def reset(self):
         """Forget the BDF2 history, so the next step bootstraps again.
@@ -310,14 +226,7 @@ class Solver:
         Call after a discontinuity in the solution that the two-level history
         should not carry across -- or after restarting from a saved state.
         """
-        self._prev = None
-
-
-def _as_2d(temperature):
-    t = numpy.asarray(temperature, dtype=numpy.float64)
-    if t.ndim == 1:
-        return t[None, :], True
-    return t, False
+        self._rs.reset()
 
 
 # -- backwards-compatible functional interface ---------------------------

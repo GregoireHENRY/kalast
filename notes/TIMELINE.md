@@ -7021,3 +7021,166 @@ thread cannot say that the series has settled. Within 3e-7 of the CPU on 3,000 f
 of bounces; an isothermal closed box within 1e-7. With it the plan's item E2 is done on both sides;
 what is left is to run it inside `GpuStepper` without the round trip through the host. Note:
 `notes/2026-11-23_tpm_view_factor_exact/`.
+
+## 2026-11-23 — the Moon of Hayne et al. (2017), against Diviner and Apollo
+
+The first run of the thermal model against measurements, after the PhD committee asked for it the
+same day: the lunar regolith of Hayne et al. (2017) on `core.Stepper` with a graded `Ground`
+(density and conductivity with depth, conductivity and heat capacity with temperature, the heat
+flow at the base). Diviner's equator within 1.3 K (noon 385.2 K for 385, midnight 100.2 for 101,
+minimum 93.7 for 95); the 40 K by which the ground is warmer at depth than at the surface at
+Apollo 15 and 17, within 2 K; the day's means themselves 7 to 9 K under Apollo's, open. Converged in
+step, scheme and layers (0.1 K). The papers' plan item P1.25. Note: `notes/2026-11-23_moon_hayne/`.
+
+## 2026-11-24 — roughness in the boundary condition, and Kuehrt's correction on the GPU
+
+The user, after a list of what was still one-sided: "i want you to do roughness in BC so we have two independent way
+of simulating thermal roughness. Do it on CPU and GPU like all the other methods. Existing roughness with Kuhrt
+correction should be CPU and GPU also", and as a rule, "all methods should be implemented both CPU and GPU fully".
+`tpm::craters::CraterColumns` (`kalast.tpm.roughness.CraterColumns`): a spherical crater under each facet, a column
+under each of its equal-area elements, each absorbing its sunlight past the rim and the crater's light and heat to
+every order (every element of a sphere sees the same share of the rest: a mean a step, no view factors). Each
+element's sunlight is exact: half the integral of `p x dp` round the lit part of it, the rim's shadow being a cap of
+the sphere, so the crater takes the sunlight through its opening to 2e-8 for any number of elements. Without
+conduction it comes to Kuehrt's integral at first order (0.8 % at 8 rings, 0.2 % at 32); with it, a settled turn
+sends out 0.999995 of what came in. GPU twins: `GpuCraterColumns` (a pass writes the elements' fluxes into a
+`GpuStepper`; within 0.005 K of the CPU over a turn) and `GpuCrater` (Kuehrt's quadrature; within 1e-4, a node's
+share where one sits on the shadow's edge). Note: `notes/2026-11-24_tpm_roughness/`.
+
+Then what stands in the way, on the CPU, as the user asked ("Blocking facets (occultations and eclipses) should be
+used in view factor on both CPU and GPU"; "Implement penumbra on the CPU too"). `kalast::rays::Bvh`, rays against
+triangles through a tree of boxes in double precision. `ViewFactors::visible` (`exchange.ViewFactors.visible`): the
+exact factor times the share of the rays between points of two facets that nothing crosses, only between points each
+in front of the other and each ray weighed by the factor's integrand (counted alike, 16 points were worse than 4);
+four rays first, as the GPU's shadows do. On a crater in a plane, 2,048 facets in 2.4 s, each facet's share within
+0.0003 of the hemicube's at the median. `shadowing::lit_fractions_disc`: the GPU's ray mode on the CPU, the same
+corners, centre, disc samples and turns: every facet wholly lit or dark the same as the GPU's, penumbrae the same at
+the median. rayon, already in the lock file, for the CPU's cores (one thread in the browser).
+
+And the GPU loop kept on the GPU, as the user asked ("GPU only without CPU blocking unless users asks data
+accessed"): `sim.gpu_context()` gives the window's own device to the thermal model's GPU parts; `sim.shadows_into(
+body, stepper)` writes each frame's per-facet lit fractions into a stepper on the GPU (a small pass after the facet
+pass, maps or rays, split to be read back or kept); `GpuStepper.insolate`, `GpuExchange.exchange(steppers)` (gather,
+reflections, scatter into each stepper's flux, one submission) and `GpuStepper.step_flux` put the exchange between
+bodies inside the stepping. Against the host's way: the same temperatures to the bit with the maps and with the rays
+on a crater, and 6e-5 K after 100 steps of two plates warming each other.
+
+Then E7 and E5's band, as the user asked ("implement this in core"; "complete this"): `tpm::radiance::Band`, a band's
+radiance table in double precision with the defined constants (Python's `BandRadiance` now wraps it), within 7e-7 of
+`GpuRadiance` reading it; the thermal image and the disc's thermal flux on the CPU (`tpm::observe`: rays through the
+renderer's pixels to the nearest facet, and the sum over the facets with their share in view) and on the GPU
+(`sim.request_thermal_image`: the facet-id render, then each pixel its facet's radiance, from the host or from a
+`GpuRadiance` bound to a `GpuStepper` with nothing crossing to the host). On an icosphere the GPU's image is the
+CPU's on 99.8 % of the pixels and the fluxes agree with the facet sum within 1e-4.
+
+Then E12, as the user asked ("fix this"): `kalast.tpm.routine`, `nonuniform`, `explicit`, `implicit` and `heating`
+compute in the core, their names and results kept. `tpm::nodes` holds the older solvers on node depths as they were:
+the variable-spacing second difference, forward Euler and RKC with the surface solved again at every stage, backward
+Euler, Crank-Nicolson and BDF2 with the surface eliminated and Newton's method on it, heat1d's grid and laws.
+`tpm::heating` holds the first-order flux one body's rows absorb, the reflections on its own block, the emitted flux,
+the screening estimate, the synodic period and the pairing with a proxy (a k-d tree); `exchange::ViewFactors` gained
+`block`, `hstack` and `vstack` for it. Against the modules as they were, function by function: all but the implicit
+solve to the bit; the implicit solve (Thomas's elimination where scipy called LAPACK) within 4e-14 of the
+temperatures; heating's products within 3e-16, its builder keeping the same factors at the threshold.
+`examples/analytical/sinusoidal.py` prints the same errors on every line, its solvers 1.5 to 3 times faster (one
+run). Open: `tests/test_stubs.py`'s coverage check fails on stub classes no case covers (`TelescopeConfig`, six in
+`kalast/shape.pyi`), from before this.
+
+## 2026-12-02 — the status of three weeks; what the notes still listed, finished; the GPU's remainder mended
+
+The user, reading the notes of 19 to 24 November: "it seems notes were not updated with latest work ... write a
+status note in date of today", and of their "Not done" lists: "finish all the above not done and still open".
+`notes/2026-12-02_status/`: 9 November to 2 December, what was done and tested, what each open line of the older
+notes became, the checks against exact results, other codes and measurements, the two papers, the releases; the
+notes of 18 to 23 November now say what was done since.
+
+What was really left, done the same day on the CPU and the GPU (`notes/2026-12-02_tpm_open_items/`):
+
+- **One material takes the laws a ground takes**: `Properties.laws` (`radiative_conductivity`,
+  `heat_capacity_polynomial`, `stability_maxdt(dz, temperatures=)`), read as the ground of one material that it is
+  (`GroundView::of`), to the bit; the GPU within 0.0001 K.
+- **An albedo that grows with the Sun's angle of incidence** (`albedo_incidence`, Hayne et al. 2017, equation A8), in
+  `solar_bc`, the new `core.insolation` and the GPU's `step_sun`. The exchange and the craters take the albedo at
+  normal incidence.
+- **A graded ground of a material that changes with depth**: `Ground.graded(conductivity=, density=)` at
+  `Ground.graded_depths`.
+- **E7's rest**: `radiance.observed` and `GpuObserved`, each facet's radiance with Kuehrt's correction and the
+  sunlight it reflects in the band (`Band.solar_irradiance`), into the thermal image without a readback. The
+  correction runs away within 2 degrees of the terminator (12 to 33 at 89.5 degrees of incidence) and is applied
+  under 85 degrees of incidence as under 75 of emission. In 8 to 14 micrometres the reflected sunlight is under 0.2 %
+  of the emission on warm sunlit ground.
+- **The engine in double precision**: `--no-default-features --features use_f64` builds it without the UI app, which
+  is single precision (its 69 errors are left); 99 thermal tests pass, the GPU in single precision within 0.00002 to
+  0.00008 K of the CPU in double on every scheme.
+- **A first benchmark** (the laptop, in use): the CPU steps one material 1.1 to 5 times faster than the GPU at a
+  million facets, the two are level on a ground with laws.
+- **The Moon**: the same run on the engine's own laws, on the GPU, and as `examples/moon/equator.py`; with the
+  Apollo sites' albedo (0.07) three of the four means are within the measurements' 5 K.
+
+**Found on the way: the GPU stepper lost every change under a float's spacing on macOS.** Its compensated sum was
+compiled away by Metal's fast math (the note of 22 November says it held). The deep layers of a graded column stood
+still or moved by whole spacings: 2.2 K at 1.9 m under the Moon's surface after 300 lunar days, the surfaces right
+within 0.06 K. Mended in `shaders/tpm_stepper.wgsl`: the sum's rounding error is taken from the floats' bits. The
+GPU's column is now the CPU's over 300 lunar days. 0.5.15 as released has the bug.
+
+The changelog's head is `v0.5.16-beta`, 0.5.15 being released (23 November).
+
+Open: the craters' columns through a band's response; the UI app and the Python module in double precision; the
+benchmark on a quiet machine and on the desktop; the Moon against Diviner's night curves and against `heat1d` (both
+a download); what is left under Apollo's means (2 to 6 K); the papers, which have not moved since 19 November;
+`tests/test_stubs.py`'s coverage check, as before.
+
+## 2026-12-02, afternoon and evening — double precision everywhere; the browser's thermal bridge; the Moon and Ryugu against measurements; Paper I's sections 3 and 4
+
+The user answered the morning's status line by line: "UI app and python should allow to use double precision as
+optional too"; of the browser's Python bridge, "do this"; of `tests/test_stubs.py`, "fix this"; of the three
+downloads, "yes! this is important", then "check what i have already at gregoireh@atmos in home kalast archive
+folder"; "now thats engine improved, paper 1 can be updated", with the comparisons against other models and
+"existing thermal dataset (Moon missions/observations, Hayabusa2, ...)"; and of publishing 0.5.16-beta, "yes when
+other fixes i asked are done too". Four pieces ran side by side as parallel agents (the Moon, Ryugu, the paper, the
+bridge) while the engine's fixes were made in the main session.
+
+- **Double precision as an option, for the engine, the UI app and the Python module** (`e2c4d79`,
+  `notes/2026-12-02_double_precision/`). `use_f64` builds everything; the scene is computed in the engine's `Float`
+  and narrowed where it is written to the GPU (`kalast::Precision`); `kalast.Float` and `kalast.FLOAT_BITS` tell a
+  script which it runs on; a Rust example hosted by a double-precision app is built in double precision. 513 Rust
+  tests and 65 of 66 Python test files pass in double precision, single precision is unchanged. Only this Mac was
+  built; releases stay single precision.
+- **`tests/test_stubs.py`** passes: the seven stub classes it named are compared with live objects.
+- **The browser's Python has the thermal model** (`6325942`, `notes/2026-12-02_web_tpm_bridge/`): 77 names bridged,
+  3,907 values the desktop's, the package's own thermal tests run in the page. Not the GPU classes, which wait on a
+  read that does not block.
+- **The Moon against `heat1d` and Diviner's night** (`e1f8c34`, `notes/2026-12-02_moon_heat1d_diviner/`). The two
+  codes give the same Moon on fine layers (0.21 K at most); `heat1d` as it comes is 1.1 K colder at night than its
+  own equations' solution; kalast's night is 0.5 to 0.8 K above Diviner's regolith temperatures at 0, 30 and 60
+  degrees, nothing fitted; what is left under Apollo's means is the sites' photometry. Figure A4 of Hayne et al.
+  need not be an albedo of 0.10 (the morning's reading): `heat1d`'s defaults give it.
+- **Ryugu against Hayabusa2's TIR, a first comparison** (`53a45b0`, `notes/2026-12-02_ryugu_tir/`), from the data
+  on the user's own archive, nothing downloaded. A smooth Ryugu fits at no thermal inertia; craters with their own
+  columns at an rms slope of 47 degrees and a thermal inertia of 500 follow TIR's flat day within 2.1 K between
+  mean curves (5.9 K rms over 2.6 million pixels). A check, not a retrieval.
+- **Paper I** (`~/projects/paper-tpm`, `3478e21` to `2b699ad`): sections 3 and 4 written from the engine, 24 pages,
+  the Moon, Deimos and Ryugu in it; the new equations listed for the user's check.
+
+**Three faults of the engine found by this work and mended:**
+
+- `kalast.tpm.emit.radiance` and the integration rules under it read past the end of their arrays and panicked
+  for any input, in every release (`469c06e`).
+- **In single precision the explicit scheme stood still on layers much thinner than a problem asks for**: the
+  paper's own slab of 1000 layers of 0.1 mm ended 2.5 K from its solution. The remainder a step cannot add was
+  kept in a graded column's thick layers only; it is kept wherever a layer's steps are small now, for one material
+  in `core.Stepper` as for a `Ground`: 2.7e-5 K from the exact solution where the three calls without memory are
+  0.4 K off, at no measured cost (`13a9831`).
+- Arrays of the other float type refused with a message that named no cause; Newton's method unable to meet a
+  threshold under a float's spacing (`13a9831`, `6cae400`).
+
+The version is 0.5.16 in the three manifests; the changelog's head is `v0.5.16-beta`.
+
+Open: the thermal model's GPU classes in the browser (a non-blocking read in the engine); the implicit schemes and
+the craters' columns on one core only; Kuehrt's ratio at its default 32 nodes (up to 6 % from 128 at worst); a band
+for `CraterColumns.radiance`; a roughness of tilted facets without a cavity, which kalast has not, and which the
+factor of two with Shimaki et al.'s thermal inertia for Ryugu may come from; the albedo's law and the scattered
+share not adding up to one; Linux and Windows not built in double precision, and nothing in CI that builds it; the
+benchmark on a quiet machine and on the desktop; Paper I's abstract, introduction, Didymos section, discussion and
+conclusions, and the user's check of its equations.
+

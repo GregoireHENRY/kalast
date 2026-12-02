@@ -4,9 +4,43 @@
 
 import numpy  # noqa: F401
 import os  # noqa: F401
+from typing import Sequence
 
 class Properties:
     def __init__(self, albedo: float = ..., emissivity: float = ..., density: float = ..., heat_capacity: float = ..., thermal_inertia: float = ..., conductivity: float = ..., diffusivity: float = ...) -> None:
+        ...
+    radiative_conductivity: float
+    """`chi` in `k(T) = k_c (1 + chi (T / 350)**3)`, the conductivity of a
+    regolith with the part that radiation between its grains carries:
+    `k_c` is `conductivity`. 2.7 for the Moon (Hayne et al. 2017); 0, the
+    default, for a conductivity that does not change with temperature.
+    As `Ground.radiative_conductivity`, for a body of one material.
+    """
+    @property
+    def heat_capacity_polynomial(self) -> list[float] | None:
+        """The heat capacity as a polynomial of the temperature, `c(T) = a[0] +
+        a[1] T + ... + a[4] T**4` (J/kg/K), in place of `heat_capacity`: up
+        to five coefficients, from the constant up. `None`, the default, for
+        `heat_capacity` as it is. As `Ground.heat_capacity_polynomial`.
+        """
+        ...
+    @heat_capacity_polynomial.setter
+    def heat_capacity_polynomial(self, value: Sequence[float] | None) -> None: ...
+    albedo_incidence: tuple[float, float] | None
+    """`(a, b)` of an albedo that grows with the Sun's angle of incidence
+    `i`, `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`: `(0.06,
+    0.25)` for the Moon (Hayne et al. 2017, equation A8). `None`, the
+    default, for an albedo that does not change. As
+    `Ground.albedo_incidence`.
+    """
+    def stability_maxdt(self, dz: float, s: float = ..., temperatures: tuple[float, float] | None = ...) -> float:
+        """The largest stable time step (s) of the explicit scheme for layers
+        `dz` (m) apart, `s = 1/2` its limit. For a material that changes
+        with temperature (`radiative_conductivity`,
+        `heat_capacity_polynomial`), give the `temperatures` it will meet,
+        `(lowest, highest)` in K: the step is then the one that holds at any
+        of them. As `Ground.stability_maxdt`.
+        """
         ...
     albedo: float
     emissivity: float

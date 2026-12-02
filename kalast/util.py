@@ -58,6 +58,17 @@ from kalast._rs.util import (  # noqa
     SPICE_PICTUR_3,
     SFLUX_545,
 )
+import kalast._rs.util as _rs_util
+
+FLOAT_BITS: int = getattr(_rs_util, "FLOAT_BITS", 32)
+"""The engine's floating-point width in bits: 32, or 64 when kalast is built
+in double precision (`maturin develop --release --features ext,use_f64`)."""
+
+Float = numpy.float64 if FLOAT_BITS == 64 else numpy.float32
+"""The engine's precision as a numpy type, for an array the engine changes in
+place: `numpy.zeros((layers, facets), dtype=kalast.Float)`. `numpy.float32`,
+or `numpy.float64` in a double-precision build. What a GPU computes
+(`kalast._rs.tpm.gpu`) is `numpy.float32` in both."""
 
 
 def mat_axis_angle(axis: numpy.ndarray, angle: float) -> numpy.ndarray:

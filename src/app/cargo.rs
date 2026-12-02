@@ -43,10 +43,14 @@ pub fn build_dir() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("KALAST_HOSTED_TARGET_DIR") {
         return std::path::PathBuf::from(dir);
     }
-    let features = if cfg!(feature = "python") {
-        "python"
-    } else {
-        "plain"
+    // One folder a feature set: a guest is built with the host's features,
+    // its precision among them, and two sets' artefacts would overwrite
+    // each other.
+    let features = match (cfg!(feature = "python"), cfg!(feature = "use_f64")) {
+        (true, false) => "python",
+        (false, false) => "plain",
+        (true, true) => "python-f64",
+        (false, true) => "plain-f64",
     };
     wrapper_dir().join(features)
 }
@@ -117,13 +121,19 @@ fn kalast_dependency(root: &std::path::Path) -> String {
     // process that will load it was. An `embed` guest into an `ext` host
     // (`python -m kalast` hosting a `.rs`) would bring its own libpython
     // into an interpreter that already has one.
-    let features = if cfg!(feature = "embed") {
-        ", features = [\"embed\"]"
+    //
+    // And its precision: `use_f64` changes every `Float`, `Vec3` and `Mat4`
+    // that crosses the boundary.
+    let mut names: Vec<&str> = Vec::new();
+    if cfg!(feature = "embed") {
+        names.push("\"embed\"");
     } else if cfg!(feature = "ext") {
-        ", features = [\"ext\"]"
-    } else {
-        ""
-    };
+        names.push("\"ext\"");
+    }
+    if cfg!(feature = "use_f64") {
+        names.push("\"use_f64\"");
+    }
+    let features = if names.is_empty() { String::new() } else { format!(", features = [{}]", names.join(", ")) };
     if root.join("Cargo.toml").is_file() && root.join("src").is_dir() {
         let path = root.to_string_lossy().replace('\\', "/");
         format!("kalast = {{ path = \"{path}\", default-features = false{features} }}")
@@ -1124,7 +1134,7 @@ mod tests {
         // feature set, and the assertion has to follow it or the test only
         // passes in the default build. See `dependency_tests`.
         assert_eq!(
-            manifest.contains("features = [\"embed\"]"),
+            manifest.contains("features = [\"embed\""),
             cfg!(feature = "embed"),
             "the host's features are passed on, or the layouts disagree"
         );
@@ -1186,8 +1196,9 @@ mod dependency_tests {
         let repo = std::env::current_dir().unwrap();
         for dep in [kalast_dependency(&repo), kalast_dependency(std::path::Path::new("/"))] {
             assert!(dep.contains("default-features = false"), "{dep}");
-            assert_eq!(dep.contains("features = [\"embed\"]"), cfg!(feature = "embed"), "{dep}");
-            assert_eq!(dep.contains("features = [\"ext\"]"), cfg!(feature = "ext"), "{dep}");
+            assert_eq!(dep.contains("features = [\"embed\""), cfg!(feature = "embed"), "{dep}");
+            assert_eq!(dep.contains("features = [\"ext\""), cfg!(feature = "ext"), "{dep}");
+            assert_eq!(dep.contains("\"use_f64\"]"), cfg!(feature = "use_f64"), "the host's precision is the guest's: {dep}");
             assert!(
                 !dep.contains("features = [\"python\"]"),
                 "`python` alone says nothing about linking: {dep}"

@@ -14,7 +14,8 @@ the GPU twin after it the same day.
 - [x] Python wrapper, stubs, 8 Python tests against the Python solvers it replaces
 - [x] 15 Rust tests
 - [x] the same on the GPU (`shaders/tpm_stepper.wgsl`, `src/tpm/gpu_stepper.rs`), and CPU against GPU on each scheme
-- [ ] `kalast/tpm/implicit.py`, `explicit.py`, `nonuniform.py` turned into wrappers (item E12)
+- [x] `kalast/tpm/implicit.py`, `explicit.py`, `nonuniform.py` turned into wrappers (item E12): done on 24 November
+      (`77c9757`, `notes/2026-11-24_tpm_roughness/`, "The Python modules on the core")
 
 ## What there is
 
@@ -99,6 +100,11 @@ t = gpu.download()
   shader of its own (`tpm_stepper_sun.wgsl`) for that reason.
 - The compensated sum holds on the GPU: wgpu compiles without fast math. After 6,400 steps of a
   wave the GPU is within 0.0005 K of the CPU, and its base at the mean.
+  **Since (2 December 2026): this was wrong on Metal.** wgpu has no switch for Metal's fast math,
+  which is on, and the shader's sum was compiled away: every change under a float's spacing was
+  lost. The wave's test passed because its changes are larger than that. Found on the Moon's
+  column on the GPU (2 K at the base after 300 lunar days) and mended the same day, the remainder
+  taken from the floats' bits: `notes/2026-12-02_tpm_open_items/`.
 - The GPU cannot refuse a step. A step past what the explicit scheme or RKC reaches is refused on
   the host from the ground as given; with laws the limit is the script's to keep.
 - `GpuTpm` (the explicit scheme on one material, by coefficients) is left as it was: the Hera
@@ -130,7 +136,9 @@ say so and check nothing where no GPU answers.
    with the BDF2 matrix on the temperatures alone, which is a backward-Euler step of 2/3 `dt`
    labelled `dt`: a first-order error at the first step, 8 K on a column far from balance. The Rust
    solver takes a full backward-Euler step. The comparison test gives the Python solver a proper
-   first step. To settle when the Python modules become wrappers (E12).
+   first step. To settle when the Python modules become wrappers (E12). **Since:** settled on
+   24 November by keeping it: `implicit.Solver` computes in the core and gives the results it gave,
+   its first BDF2 step included; `core.Stepper` is the one to use, and `implicit.py` says so.
 
 Also: `tests/test_conduction.py`'s 0.400 K for the explicit scheme is the surface node itself, one
 step behind the analytical surface (`omega dt Ta` is 0.40 K), not the conduction. With the surface
@@ -192,6 +200,11 @@ within 0.002 K for backward Euler, Crank-Nicolson, BDF2 and RKC.
 
 ## Not done
 
+**Since (written 2 December 2026):** E3 was done on 24 November (`3955b07`: the renderer's shadows written into a
+`GpuStepper`, the exchange inside the stepping) and the lunar case run on 23 November (`notes/2026-11-23_moon_hayne/`).
+The benchmark, the laws for one material and the build in float64 were done on 2 December:
+`notes/2026-12-02_tpm_open_items/`. The list below is as written on 22 November.
+
 - Per-facet lit fractions and view factors reaching the GPU model by themselves (item E3): the
   GPU takes a flux or `set_lit`, as before.
 - A benchmark of the GPU's schemes against the CPU's: not measured yet.
@@ -203,6 +216,9 @@ within 0.002 K for backward Euler, Crank-Nicolson, BDF2 and RKC.
   that way.
 
 ## State of the engine items
+
+**Since (written 2 December 2026):** every item named open below was done on 23 and 24 November. Now:
+`notes/2026-12-02_status/README.md`, section 2.
 
 E1 done. E4: the solar constant done; the surface gradient on graded grids needs nothing in the
 `Ground` form (its three top layers are even), and Newton's 0.1 K is the last correction, not the

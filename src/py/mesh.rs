@@ -1060,10 +1060,13 @@ pub fn view_factor_triangles(
 /// Nothing between the two is looked for: visibility is another question.
 #[pyfunction]
 pub fn view_factor_exact(
-    tri_a: numpy::PyReadonlyArray2<'_, Float>,
-    tri_b: numpy::PyReadonlyArray2<'_, Float>,
+    tri_a: numpy::PyArrayLike2<'_, Float, numpy::AllowTypeChange>,
+    tri_b: numpy::PyArrayLike2<'_, Float, numpy::AllowTypeChange>,
 ) -> PyResult<Float> {
-    let read = |t: &numpy::PyReadonlyArray2<'_, Float>| -> PyResult<crate::mesh::Triangle> {
+    // Vertices of any float type, or lists: numpy's default is float64, and
+    // an array of it was refused with "'ndarray' object is not an instance
+    // of 'ndarray'".
+    let read = |t: &numpy::PyArrayLike2<'_, Float, numpy::AllowTypeChange>| -> PyResult<crate::mesh::Triangle> {
         let a = t.as_array();
         if a.dim() != (3, 3) {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(

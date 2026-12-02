@@ -189,6 +189,83 @@ def test_what_the_gpu_cannot_refuse_is_refused_before():
     assert numpy.array_equal(gpu.download(), start(layers))
 
 
+def test_one_material_with_laws_and_the_albedos_law_on_the_gpu():
+    """A `Properties` whose conductivity and heat capacity change with temperature, stepped on the GPU as on the
+    CPU, and `albedo_incidence` in the sunlight the GPU computes."""
+    GpuStepper, ctx = gpu_class()
+    if GpuStepper is None:
+        return
+    from kalast.util import AU
+
+    lawful = properties.Properties(albedo=0.1, emissivity=0.9, density=2000.0, heat_capacity=600.0, thermal_inertia=120.0)
+    lawful.compute_conductivity_diffusivity()
+    lawful.radiative_conductivity = 2.7
+    lawful.heat_capacity_polynomial = MOON
+    layers = 20
+    limit = lawful.stability_maxdt(DZ, temperatures=(100.0, 420.0))
+    for scheme in SCHEMES:
+        dt = step_of(scheme, limit)
+        t = start(layers)
+        cpu = core.Stepper(scheme, stages=3)
+        gpu = GpuStepper(lawful, layers, FACETS, DZ, scheme=scheme, stages=3, context=ctx)
+        gpu.set_bottom_flux(0.018)
+        gpu.upload(t)
+        for k in range(300):
+            flux = PEAK * max(numpy.cos(2.0 * numpy.pi * k / 300), 0.0)
+            cpu.step(t, flux, lawful, dt, DZ, bottom_flux=0.018)
+            gpu.step(flux.astype(numpy.float32), dt)
+        assert numpy.abs(gpu.download() - t).max() < 2e-2, f"{scheme}: {numpy.abs(gpu.download() - t).max()} K"
+
+    moon = properties.Properties(albedo=0.12, emissivity=0.95, density=2000.0, heat_capacity=600.0, thermal_inertia=200.0)
+    moon.compute_conductivity_diffusivity()
+    moon.albedo_incidence = (0.06, 0.25)
+    tilts = numpy.array([0.0, 0.6, 1.2, 1.5])
+    normals = numpy.stack([numpy.cos(tilts), numpy.sin(tilts), numpy.zeros(4)], axis=1).astype(numpy.float32)
+    flux = core.insolation(1.0, numpy.cos(tilts), moon)
+    unlawful = numpy.array([core.radiation_sun(1.0, c, 0.12) for c in numpy.cos(tilts)])
+    assert flux[0] == numpy.float32(unlawful[0]) and flux[3] < 0.5 * unlawful[3]
+    dz = 2e-3
+    dt = 8.0 * core.stability_maxdt(moon.diffusivity, dz * dz)
+    t = core.columns(16, 4, 250.0)
+    cpu = core.Stepper("crank-nicolson")
+    gpu = GpuStepper(moon, 16, 4, dz, scheme="crank-nicolson", context=ctx)
+    gpu.set_geometry(numpy.zeros((4, 3), numpy.float32), normals)
+    gpu.upload(t)
+    for _ in range(100):
+        cpu.step(t, flux, moon, dt, dz)
+        gpu.step_sun([float(AU), 0.0, 0.0], float(AU), dt)
+    assert numpy.abs(gpu.download() - t).max() < 5e-3, f"{numpy.abs(gpu.download() - t).max()} K with the albedo's law"
+    assert t[0, 0] > t[0, 1] > t[0, 2] > t[0, 3]
+
+
+def test_changes_under_a_floats_spacing_add_up_on_the_gpu():
+    """Thick layers, steps a fiftieth of the explicit limit, a small heat flow at the base: each step moves a
+    layer by hundredths of a float's spacing at 270 K. The CPU keeps them and so must the GPU: on Metal the
+    shader's compensated sum was compiled away until 2 December 2026, and nothing moved."""
+    GpuStepper, ctx = gpu_class()
+    if GpuStepper is None:
+        return
+    slow = properties.Properties(albedo=0.1, emissivity=0.9, density=1800.0, heat_capacity=600.0, thermal_inertia=60.0)
+    slow.compute_conductivity_diffusivity()
+    layers, dz, q = 24, 0.05, 5e-5
+    dt = 0.02 * core.stability_maxdt(slow.diffusivity, dz * dz)
+    top = numpy.full(2, 270.0, numpy.float32)
+    for scheme in ("crank-nicolson", "bdf2"):
+        t = core.columns(layers, 2, 270.0)
+        cpu = core.Stepper(scheme)
+        gpu = GpuStepper(slow, layers, 2, dz, scheme=scheme, context=ctx)
+        gpu.set_bottom_flux(q)
+        gpu.upload(t)
+        for _ in range(5000):
+            cpu.step_surface(t, top, slow, dt, dz, bottom_flux=q)
+            gpu.step_surface(top, dt)
+        g = gpu.download()
+        gained = float(t[-4, 0]) - 270.0
+        assert gained > 5e-4, f"{scheme}: the CPU's layer gained {gained} K"
+        assert abs((float(g[-4, 0]) - 270.0) / gained - 1.0) < 0.05, f"{scheme}: {float(g[-4, 0]) - 270.0} K on the GPU for {gained} K"
+        assert numpy.abs(g - t).max() < 2e-4, f"{scheme}: {numpy.abs(g - t).max()} K apart"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

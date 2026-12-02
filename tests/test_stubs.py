@@ -127,6 +127,39 @@ UNCOVERED = {
 _CASES = None
 
 
+def _a_shape():
+    """A `View`, a `Maplet`, a `ViewReport`, a `Report`, a `Surface` and a
+    `Hull`: a small hill rendered under three Suns from straight above, and a
+    flat maplet solved once from those three images."""
+    import numpy as np
+
+    import kalast.scattering
+    import kalast.shape
+
+    size = 17
+    j, i = np.mgrid[0:size, 0:size]
+    hill = (0.4 * np.exp(-((i - 8) ** 2 + (j - 8) ** 2) / 18.0)).astype(np.float32)
+    maplet = kalast.shape.Maplet([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0, hill)
+    law = kalast.scattering.LommelSeeligerLambert()
+    position, focal = [0.0, 0.0, 200.0], 400.0
+    axes = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]
+    views = []
+    for k, sun in enumerate(([0.6, 0.0, 0.8], [0.0, 0.6, 0.8], [-0.6, 0.0, 0.8])):
+        blank = kalast.shape.View(np.zeros((48, 48), np.float32), position, axes, focal, sun)
+        image = maplet.render(blank, law)
+        views.append(
+            kalast.shape.View(
+                np.nan_to_num(image).astype(np.float32), position, axes, focal, sun,
+                valid=np.isfinite(image), name=f"sun {k}",
+            )
+        )
+    flat = kalast.shape.Maplet([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0, np.zeros_like(hill))
+    report = flat.solve(views, law, iterations=1)
+    assert len(report.views) == 3 and all(v.used for v in report.views), report.views
+    surface = kalast.shape.Surface(*maplet.mesh())
+    return views[0], maplet, report.views[0], report, surface, kalast.shape.Hull(20.0)
+
+
 def _a_ground():
     """A small `Ground`, from properties whose conductivity is computed."""
     import kalast.tpm.core
@@ -168,6 +201,7 @@ def _cases():
     app.config.open_in_background = True
     _mesh = _a_mesh()
     _reduced = _a_reduction()
+    _shape = _a_shape()
     _CASES = [
         # App first: `app.simulation.config.<tab>` is the whole point, and it
         # was the one class this test did not cover when the stubs first
@@ -207,6 +241,15 @@ def _cases():
         ("kalast/telescope.pyi", "Frame", _reduced[0]),
         ("kalast/telescope.pyi", "Reduction", _reduced[1]),
         ("kalast/app/config.pyi", "DebugConfig", app.simulation.config.debug),
+        ("kalast/app/config.pyi", "TelescopeConfig", app.simulation.config.telescope),
+        # The shape module's six, from a hill of 17 points seen three times:
+        # they stood outside this list, so the coverage check below failed.
+        ("kalast/shape.pyi", "View", _shape[0]),
+        ("kalast/shape.pyi", "Maplet", _shape[1]),
+        ("kalast/shape.pyi", "ViewReport", _shape[2]),
+        ("kalast/shape.pyi", "Report", _shape[3]),
+        ("kalast/shape.pyi", "Surface", _shape[4]),
+        ("kalast/shape.pyi", "Hull", _shape[5]),
         ("kalast/app/simulation.pyi", "Simulation", app.simulation),
         ("kalast/app/simulation.pyi", "State", app.simulation.state),
         ("kalast/app/frame.pyi", "Eye", app.simulation.camera),
@@ -217,6 +260,8 @@ def _cases():
         ("kalast/tpm/core.pyi", "Ground", _a_ground()),
         ("kalast/tpm/core.pyi", "Stepper", kalast.tpm.core.Stepper("bdf2")),
         ("kalast/tpm/exchange.pyi", "ViewFactors", kalast.tpm.exchange.ViewFactors.from_csr([0.5], [0], [0, 1], 1)),
+        ("kalast/tpm/roughness.pyi", "CraterColumns", kalast.tpm.roughness.CraterColumns([[0.0, 0.0, 1.0]], rings=2)),
+        ("kalast/tpm/roughness.pyi", "Crater", kalast.tpm.roughness.Crater()),
         ("kalast/astro.pyi", "Orbit", kalast.astro.Orbit(a=1.6426, e=0.3832)),
         # Added after this list let a broken stub through. `Hapke` shipped
         # advertising `py_reflectance` -- the Rust name, because the generator

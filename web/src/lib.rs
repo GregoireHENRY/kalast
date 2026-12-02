@@ -19,6 +19,7 @@ mod config_gen;
 mod convert;
 mod folder;
 mod python;
+mod tpm;
 
 include!(concat!(env!("OUT_DIR"), "/files.rs"));
 
