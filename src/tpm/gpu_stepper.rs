@@ -1099,7 +1099,11 @@ mod tests {
             assert!(e < 2e-2, "{}: {e} K between the GPU and the CPU", scheme.name());
         }
 
-        // The albedo's law, for one material: four facets from facing the Sun to nearly edge on.
+        // The albedo's law, for one material: four facets from facing the Sun to nearly edge on. Through the
+        // shader's own `acos` and powers: not on a software adapter, whose functions are approximations.
+        if Context::with_functions_of_its_own().is_none() {
+            return;
+        }
         let mut prop = material(200.0);
         prop.albedo = 0.12;
         prop.laws.albedo = Laws::MOON_ALBEDO;

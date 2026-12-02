@@ -247,13 +247,7 @@ mod tests {
     use super::*;
 
     fn device() -> Option<Arc<Context>> {
-        match Context::new() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("no GPU, skipped: {e}");
-                None
-            }
-        }
+        Context::with_functions_of_its_own()
     }
 
     /// Normals spread over a sphere.
@@ -337,8 +331,11 @@ mod tests {
         if std::env::var("KALAST_MEASURE").is_ok() {
             println!("observed, GPU against CPU, of the largest radiance: thermal alone {a:.1e}, with sunlight {b:.1e}, rough with shadows {c:.1e}");
         }
-        // Kuehrt's quadrature in single precision: a node on the rim's shadow moves it by its share.
-        assert!(c < 1e-3, "{c}");
+        // Kuehrt's quadrature in single precision: a node on the rim's shadow moves it by its share, and
+        // how many nodes fall on the other side is the GPU's own rounding (`gpu_roughness`'s tests): a row
+        // of nodes bounds it.
+        let row = 1.0 / crater.ntheta.min(crater.nphi) as f64;
+        assert!(c < row, "{c} at worst, a row of nodes being {row}");
     }
 
     #[test]

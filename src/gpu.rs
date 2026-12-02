@@ -33,6 +33,34 @@ impl Context {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Arc<Self>, String> {
+        Self::open().map(|(context, _)| context)
+    }
+
+    /// For a test that holds the GPU to the CPU through a shader's own
+    /// functions (`sin`, `acos`, `pow`) or across a shadow's edge: none
+    /// without a GPU, and none on a software adapter (Mesa's llvmpipe,
+    /// Windows' WARP), which is what a build machine without a GPU offers.
+    /// Their functions are approximations, a thousandth off where a GPU's
+    /// are a rounding off, and nobody computes on them: on GitHub's Linux
+    /// runner the albedo's law was 0.011 K from the CPU, 0.00006 K on a GPU.
+    /// The tests that add, multiply and divide run there as anywhere.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn with_functions_of_its_own() -> Option<Arc<Self>> {
+        match Self::open() {
+            Ok((context, info)) if info.device_type != wgpu::DeviceType::Cpu => Some(context),
+            Ok((_, info)) => {
+                eprintln!("a software adapter ({}): its shader functions are approximations, nothing compared", info.name);
+                None
+            }
+            Err(e) => {
+                eprintln!("no GPU, skipped: {e}");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open() -> Result<(Arc<Self>, wgpu::AdapterInfo), String> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             apply_limit_buckets: false,
@@ -51,7 +79,7 @@ impl Context {
         }))
         .map_err(|e| format!("no GPU device: {e}"))?;
 
-        Ok(Arc::new(Self { device, queue }))
+        Ok((Arc::new(Self { device, queue }), adapter.get_info()))
     }
 
     /// Split a linear invocation count into a dispatch respecting the 65,535
