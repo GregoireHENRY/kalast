@@ -322,8 +322,9 @@ impl CraterColumns {
             bail!("the surface of element column {t} is at {i} K: it must be finite, 0 or more");
         }
         let (sun, surface) = self.prepare(sun, flux, lit, thermal, incoming)?;
-        let mut d = vec![0.0; n];
-        for f in 0..facets {
+        let _ = facets;
+        for_each_facet(out, n, |f, out| {
+            let mut d = vec![0.0; n];
             let &Surface { albedo: a, emissivity: e, lit: l, scattered: ev, thermal: eir } = &surface[f];
             let dbar = self.seen_local(self.local(f, sun), &mut d);
             let s = self.s;
@@ -335,9 +336,9 @@ impl CraterColumns {
             let jir = (emitted + (1.0 - e) * (1.0 - s) * eir) / (1.0 - (1.0 - e) * s);
             let common = (1.0 - a) * ((1.0 - s) * ev + s * jv) + e * ((1.0 - s) * eir + s * jir);
             for k in 0..n {
-                out[f * n + k] = ((1.0 - a) * flux * l * d[k] + common) as Float;
+                out[k] = ((1.0 - a) * flux * l * d[k] + common) as Float;
             }
-        }
+        });
         Ok(())
     }
 
@@ -358,14 +359,15 @@ impl CraterColumns {
         self.check(&[("flat temperatures", flat.len(), facets), ("the result", out.len(), self.columns())])?;
         let (sun, surface) = self.prepare(sun, flux, lit, thermal, incoming)?;
         let sigma = STEFAN_BOLTZMANN as f64;
-        let mut d = vec![0.0; n];
-        for f in 0..facets {
+        let _ = facets;
+        for_each_facet_with(flat, out, n, |f, flat, out| {
+            let mut d = vec![0.0; n];
             let &Surface { albedo: a, emissivity: e, lit: l, scattered: ev, thermal: eir } = &surface[f];
             let local = self.local(f, sun);
             let dbar = self.seen_local(local, &mut d);
             let s = self.s;
             let flat_absorbed = (1.0 - a) * (flux * l * local[2].max(0.0) + ev) + e * eir;
-            flat[f] = (flat_absorbed / (e * sigma)).powf(0.25) as Float;
+            *flat = (flat_absorbed / (e * sigma)).powf(0.25) as Float;
             let jv = a * (flux * l * dbar + (1.0 - s) * ev) / (1.0 - a * s);
             // The crater's mean emission M closes on itself: M = a' + e S M / (1 - (1 - e) S).
             let reflected = (1.0 - e) * (1.0 - s) * eir;
@@ -375,9 +377,9 @@ impl CraterColumns {
             let common = (1.0 - a) * ((1.0 - s) * ev + s * jv) + e * ((1.0 - s) * eir + s * jir);
             for k in 0..n {
                 let q = (1.0 - a) * flux * l * d[k] + common;
-                out[f * n + k] = (q / (e * sigma)).powf(0.25) as Float;
+                out[k] = (q / (e * sigma)).powf(0.25) as Float;
             }
-        }
+        });
         Ok(())
     }
 
@@ -458,13 +460,14 @@ impl CraterColumns {
             None => STEFAN_BOLTZMANN as f64 * t.powi(4) / PI,
         };
         let s = self.s;
-        let mut v = vec![0.0; n];
-        for f in 0..facets {
+        for_each_facet(out, 1, |f, out| {
+            let out = &mut out[0];
+            let mut v = vec![0.0; n];
             let local = self.local(f, observer);
             let mu_e = local[2];
             if !(mu_e > 0.0) {
-                out[f] = 0.0;
-                continue;
+                *out = 0.0;
+                return;
             }
             self.seen_local(local, &mut v);
             let e = if emissivity.len() == 1 { emissivity[0] } else { emissivity[f] } as f64;
@@ -476,8 +479,8 @@ impl CraterColumns {
             }
             let crater = shown / (n as f64 * (1.0 - s)) + mu_e * (1.0 - e) * s * (all / n as f64) / (1.0 - (1.0 - e) * s);
             let flat = e * b(surface[f] as f64) * mu_e;
-            out[f] = ((1.0 - self.density) * flat + self.density * crater) as Float;
-        }
+            *out = ((1.0 - self.density) * flat + self.density * crater) as Float;
+        });
         Ok(())
     }
 
@@ -502,6 +505,29 @@ impl CraterColumns {
             facets * n,
         )
     }
+}
+
+/// `job(f, piece)` for each facet's `width` values of `out`, on threads where there are any. Each facet's
+/// arithmetic is its own, so the result is the same as one facet after another, to the bit.
+pub(crate) fn for_each_facet<T: Send>(out: &mut [T], width: usize, job: impl Fn(usize, &mut [T]) + Sync + Send) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        out.par_chunks_mut(width).enumerate().with_min_len(16).for_each(|(f, o)| job(f, o));
+    }
+    #[cfg(target_arch = "wasm32")]
+    out.chunks_mut(width).enumerate().for_each(|(f, o)| job(f, o));
+}
+
+/// `for_each_facet` with one value a facet beside its `width`.
+pub(crate) fn for_each_facet_with<T: Send>(one: &mut [T], out: &mut [T], width: usize, job: impl Fn(usize, &mut T, &mut [T]) + Sync + Send) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        one.par_iter_mut().zip(out.par_chunks_mut(width)).enumerate().with_min_len(16).for_each(|(f, (a, o))| job(f, a, o));
+    }
+    #[cfg(target_arch = "wasm32")]
+    one.iter_mut().zip(out.chunks_mut(width)).enumerate().for_each(|(f, (a, o))| job(f, a, o));
 }
 
 fn accumulate(v: &mut [f64; 3], w: [f64; 3]) {
@@ -1337,6 +1363,50 @@ mod tests {
         let e = c.ground(graded.view(), graded.dim().0).unwrap();
         assert_eq!(e.conductivity.ncols(), 1);
         assert_eq!(e.dim().1, 12);
+    }
+
+    /// Every facet on threads is that facet alone: what each element absorbs, the equilibrium and what an
+    /// observer sees, to the bit.
+    #[test]
+    fn the_facets_on_threads_are_each_facet_alone() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let normals: Vec<[f64; 3]> = (0..300)
+            .map(|k| {
+                let (u, v) = ((k as f64 * 0.618034).fract(), (k as f64 * 0.414214).fract());
+                let z = 2.0 * u - 1.0;
+                let r = (1.0 - z * z).sqrt();
+                [r * (2.0 * PI * v).cos(), r * (2.0 * PI * v).sin(), z]
+            })
+            .collect();
+        let c = CraterColumns::new(&normals, 2.6, 0.6, 3).unwrap();
+        let n = c.elements();
+        let prop = material(0.12, 0.9);
+        let temperature: Vec<Float> = (0..c.columns()).map(|k| 150.0 + 200.0 * ((k * 37 % 101) as Float / 101.0)).collect();
+        let surface: Vec<Float> = (0..c.facets()).map(|f| 180.0 + 150.0 * ((f * 13 % 31) as Float / 31.0)).collect();
+        let lit: Vec<Float> = (0..c.facets()).map(|f| if f % 7 == 0 { 0.4 } else { 1.0 }).collect();
+        let (sc, th): (Vec<Float>, Vec<Float>) = (0..c.facets()).map(|f| (3.0 * (f % 5) as Float, 20.0 * (f % 3) as Float)).unzip();
+        let sun = [0.3, -0.5, 0.81];
+        let observer = [-0.2, 0.4, 0.89];
+        let (mut absorbed, mut flat, mut equilibrium, mut seen) = (vec![0.0; c.columns()], vec![0.0; c.facets()], vec![0.0; c.columns()], vec![0.0; c.facets()]);
+        pool.install(|| {
+            let inc = Some((ArrayView1::from(&sc), ArrayView1::from(&th)));
+            c.absorbed(sun, 1300.0, Some(ArrayView1::from(&lit)), ArrayView1::from(&temperature), Thermal::Body(&prop), inc, &mut absorbed).unwrap();
+            c.equilibrium(sun, 1300.0, Some(ArrayView1::from(&lit)), Thermal::Body(&prop), inc, &mut flat, &mut equilibrium).unwrap();
+            c.radiance(observer, ArrayView1::from(&surface), ArrayView1::from(&temperature), Thermal::Body(&prop), Some(10e-6), &mut seen).unwrap();
+        });
+        for f in 0..c.facets() {
+            let one = CraterColumns::new(&normals[f..f + 1], 2.6, 0.6, 3).unwrap();
+            let t = &temperature[f * n..(f + 1) * n];
+            let inc = Some((ArrayView1::from(&sc[f..f + 1]), ArrayView1::from(&th[f..f + 1])));
+            let (mut a, mut fl, mut e, mut r) = (vec![0.0; n], vec![0.0; 1], vec![0.0; n], vec![0.0; 1]);
+            one.absorbed(sun, 1300.0, Some(ArrayView1::from(&lit[f..f + 1])), ArrayView1::from(t), Thermal::Body(&prop), inc, &mut a).unwrap();
+            one.equilibrium(sun, 1300.0, Some(ArrayView1::from(&lit[f..f + 1])), Thermal::Body(&prop), inc, &mut fl, &mut e).unwrap();
+            one.radiance(observer, ArrayView1::from(&surface[f..f + 1]), ArrayView1::from(t), Thermal::Body(&prop), Some(10e-6), &mut r).unwrap();
+            let same = |x: &[Float], y: &[Float]| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
+            assert!(same(&absorbed[f * n..(f + 1) * n], &a), "facet {f}: absorbed");
+            assert!(same(&equilibrium[f * n..(f + 1) * n], &e) && flat[f].to_bits() == fl[0].to_bits(), "facet {f}: equilibrium");
+            assert!(seen[f].to_bits() == r[0].to_bits(), "facet {f}: radiance");
+        }
     }
 
     #[test]

@@ -65,7 +65,7 @@
 use anyhow::{Result, anyhow, bail};
 use ndarray::{ArrayView1, ArrayViewMut2};
 
-use super::core::{self, GroundView, Laws, Newton, RowBuf, Thermal, harmonic, newton_balance, row_of};
+use super::core::{self, Laws, Newton, RowBuf, Thermal, harmonic, newton_balance, row_of, row_part};
 use crate::Float;
 
 /// How far inside the unit circle the RKC stages' polynomial is pulled, so
@@ -224,6 +224,10 @@ pub struct Stepper {
     /// How far Newton's method takes the surface balance. One iteration is
     /// the semi-implicit form.
     pub newton: Newton,
+    /// Whether the implicit schemes step the columns on several threads,
+    /// a share of the facets each: the default. Each column's arithmetic
+    /// is the same either way, so are the temperatures, to the bit.
+    pub parallel: bool,
     /// The columns' shape that the arrays below are for.
     shape: (usize, usize),
     history: Option<History>,
@@ -245,6 +249,7 @@ impl Stepper {
         Self {
             scheme,
             newton: Newton::default(),
+            parallel: true,
             shape: (0, 0),
             history: None,
             spare: Vec::new(),
@@ -430,7 +435,10 @@ impl Stepper {
 
     /// One implicit step: the elimination from the base up, the surface,
     /// and the layers from the top down. Each pass goes along a layer
-    /// across the facets, which the compiler vectorises.
+    /// across the facets, which the compiler vectorises; the facets are cut
+    /// into shares that threads step side by side (`parallel`). Nothing is
+    /// written to the temperatures before every share has its surface: an
+    /// error leaves them as they were.
     fn implicit(&mut self, t: &mut [Float], surface: &Surface<'_>, thermal: Thermal<'_>, dt: Float, dz: Float, bottom: Float) -> Result<()> {
         let (layers, facets) = self.shape;
         let n = layers * facets;
@@ -460,93 +468,27 @@ impl Stepper {
             self.spare.clear();
             self.spare.extend_from_slice(t);
         }
-        let before: &[Float] = match (&self.history, two_steps) {
-            (Some(h), true) => &h.t,
-            _ => &[],
-        };
-        let (p, s) = (&mut self.p[..], &mut self.s[..]);
-        let row = |i: usize| i * facets..(i + 1) * facets;
         let edges = Edges::new(thermal, self.newton, layers, facets, dz, bottom, t)?;
-        let mut rates = Rates::new(thermal, facets, layers, dz, t)?;
-
-        // The base: `T'_last = T'_above + rise`, in changes.
+        // An array view is invariant over its lifetime, so the material keeps its own.
+        let material = Material::of(thermal);
         {
-            let (above, last) = (&t[row(layers - 2)], &t[row(layers - 1)]);
-            p[row(layers - 1)].fill(1.0);
-            for (f, o) in s[row(layers - 1)].iter_mut().enumerate() {
-                *o = (above[f] - last[f]) + edges.rise[f];
-            }
-        }
-        let mut rhs = vec![0.0 as Float; facets];
-        for i in (1..layers - 1).rev() {
-            let (lo, hi) = rates.layer(i, t)?;
-            let (above, here, below) = (&t[row(i - 1)], &t[row(i)], &t[row(i + 1)]);
-            for f in 0..facets {
-                rhs[f] = c * (lo[f] * (above[f] - here[f]) + hi[f] * (below[f] - here[f]));
-            }
-            if two_steps {
-                let before = &before[row(i)];
-                for f in 0..facets {
-                    rhs[f] += w * (here[f] - before[f]);
-                }
-            }
-            let (p_here, p_below) = p[i * facets..(i + 2) * facets].split_at_mut(facets);
-            let (s_here, s_below) = s[i * facets..(i + 2) * facets].split_at_mut(facets);
-            for f in 0..facets {
-                let (gl, gh) = (gamma * lo[f], gamma * hi[f]);
-                let den = 1.0 + gl + gh * (1.0 - p_below[f]);
-                p_here[f] = gl / den;
-                s_here[f] = (rhs[f] + gh * s_below[f]) / den;
-            }
-        }
-        drop(rates);
-
-        // The surface's change: from what is given, or from the balance
-        // with the gradient written from the surface's temperature alone,
-        //
-        //   -3 T0' + 4 T1' - T2'  =  a T0' + b
-        let mut change = vec![0.0 as Float; facets];
-        match surface {
-            Surface::Temperature(v) => {
-                for (f, o) in change.iter_mut().enumerate() {
-                    *o = v[f] - t[f];
-                }
-            }
-            Surface::Flux(q) => {
-                let (p1, s1) = (&p[row(1)], &s[row(1)]);
-                let (p2, s2) = (&p[row(2)], &s[row(2)]);
-                let (t1, t2) = (&t[row(1)], &t[row(2)]);
-                for f in 0..facets {
-                    let a = -3.0 + p1[f] * (4.0 - p2[f]);
-                    let b = (-3.0 * t[f] + 4.0 * t1[f] - t2[f]) - a * t[f] + s1[f] * (4.0 - p2[f]) - s2[f];
-                    change[f] = edges.balance(f, t[f], q[f], a, b)? - t[f];
-                }
-            }
-        }
-
-        // From the top down, each change added to its temperature.
-        for (f, d) in change.iter().enumerate() {
-            t[f] += d;
-        }
-        let rest = &mut self.rest[..];
-        for i in 1..layers {
-            let (p, s) = (&p[row(i)], &s[row(i)]);
-            let (here, rest) = (&mut t[row(i)], &mut rest[row(i)]);
-            // The base holds no heat: it follows the layer above it.
-            let carry = i < layers - 1;
-            for f in 0..facets {
-                let d = p[f] * change[f] + s[f];
-                change[f] = d;
-                let v = here[f];
-                if carry {
-                    let step = d + rest[f];
-                    let next = v + step;
-                    rest[f] = step - (next - v);
-                    here[f] = next;
-                } else {
-                    here[f] = v + d;
-                }
-            }
+            let before: &[Float] = match (&self.history, two_steps) {
+                (Some(h), true) => &h.t,
+                _ => &[],
+            };
+            let step = Implicit { layers, facets, thermal: material, dz, gamma, c, w, two_steps, before, edges: &edges, surface };
+            let bounds = shares(facets, self.parallel);
+            let mut chunks: Vec<Chunk<'_>> = pieces(t, facets, &bounds)
+                .into_iter()
+                .zip(pieces(&mut self.p, facets, &bounds))
+                .zip(pieces(&mut self.s, facets, &bounds))
+                .zip(pieces(&mut self.rest, facets, &bounds))
+                .zip(bounds.iter())
+                .map(|((((t, p), s), rest), &f0)| Chunk { f0, t, p, s, rest, change: Vec::new() })
+                .collect();
+            let down: Vec<Result<()>> = on_threads(&mut chunks, |ch| step.eliminate(ch));
+            down.into_iter().collect::<Result<()>>()?;
+            on_threads(&mut chunks, |ch| step.apply(ch));
         }
         if self.scheme == Scheme::Bdf2 {
             let kept = std::mem::take(&mut self.spare);
@@ -556,6 +498,206 @@ impl Stepper {
             self.history = Some(History { t: kept, dt });
         }
         Ok(())
+    }
+}
+
+/// Facets a share of the implicit step holds at least: under it a thread
+/// costs more than it saves.
+const SHARE_FACETS: usize = 512;
+
+/// Where the shares of `facets` facets start, in order, with `facets` at
+/// the end: one share unless `parallel` and there are threads to take
+/// more.
+fn shares(facets: usize, parallel: bool) -> Vec<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let threads = if parallel { rayon::current_num_threads() } else { 1 };
+    #[cfg(target_arch = "wasm32")]
+    let threads = {
+        let _ = parallel;
+        1
+    };
+    let count = if threads <= 1 { 1 } else { (facets / SHARE_FACETS).clamp(1, 4 * threads) };
+    (0..=count).map(|k| k * facets / count).collect()
+}
+
+/// Each share's piece of every layer of `v`, laid out as `core::columns`
+/// lays the temperatures: share `k` holds the facets `bounds[k]..bounds[k
+/// + 1]`.
+fn pieces<'a>(v: &'a mut [Float], facets: usize, bounds: &[usize]) -> Vec<Vec<&'a mut [Float]>> {
+    let count = bounds.len() - 1;
+    let mut out: Vec<Vec<&'a mut [Float]>> = (0..count).map(|_| Vec::with_capacity(v.len() / facets.max(1))).collect();
+    for row in v.chunks_mut(facets) {
+        let mut rest = row;
+        for (k, o) in out.iter_mut().enumerate() {
+            let (here, after) = rest.split_at_mut(bounds[k + 1] - bounds[k]);
+            o.push(here);
+            rest = after;
+        }
+    }
+    out
+}
+
+/// `job` on each item, on the threads where there are several shares.
+fn on_threads<T: Send, R: Send>(items: &mut [T], job: impl Fn(&mut T) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if items.len() > 1 {
+        use rayon::prelude::*;
+        return items.par_iter_mut().map(job).collect();
+    }
+    items.iter_mut().map(job).collect()
+}
+
+/// A share of the columns for an implicit step: its facets from `f0`, each
+/// layer's piece of the temperatures and of the elimination's arrays, and
+/// the surface's change once it is known.
+struct Chunk<'a> {
+    f0: usize,
+    t: Vec<&'a mut [Float]>,
+    p: Vec<&'a mut [Float]>,
+    s: Vec<&'a mut [Float]>,
+    rest: Vec<&'a mut [Float]>,
+    change: Vec<Float>,
+}
+
+/// The material as the implicit step's shares read it: a ground's arrays
+/// and laws without the remainder its explicit steps keep, which threads
+/// cannot share.
+#[derive(Clone, Copy)]
+enum Material<'a> {
+    Body(&'a super::properties::Properties),
+    Ground { conductivity: ndarray::ArrayView2<'a, Float>, density: ndarray::ArrayView2<'a, Float>, heat_capacity: ndarray::ArrayView2<'a, Float>, laws: Laws },
+}
+
+impl<'a> Material<'a> {
+    fn of(thermal: Thermal<'a>) -> Self {
+        match thermal {
+            Thermal::Body(prop) => Material::Body(prop),
+            Thermal::Ground(g) => Material::Ground { conductivity: g.conductivity, density: g.density, heat_capacity: g.heat_capacity, laws: g.laws },
+        }
+    }
+}
+
+/// What every share of an implicit step reads.
+struct Implicit<'a, 's, 'm> {
+    layers: usize,
+    facets: usize,
+    thermal: Material<'m>,
+    dz: Float,
+    gamma: Float,
+    c: Float,
+    w: Float,
+    two_steps: bool,
+    before: &'a [Float],
+    edges: &'a Edges,
+    surface: &'a Surface<'s>,
+}
+
+impl Implicit<'_, '_, '_> {
+    /// The elimination from the base up, and the surface's change: nothing
+    /// written to the temperatures.
+    fn eliminate(&self, ch: &mut Chunk<'_>) -> Result<()> {
+        let (layers, facets, f0) = (self.layers, self.facets, ch.f0);
+        let m = ch.t[0].len();
+        // Each row is bound to a slice of its own before its loop: read through the vectors of rows, every
+        // element would load its row's address again, and nothing would be vectorised.
+        let mut rates = Rates::new(self.thermal, f0..f0 + m, layers, self.dz, &ch.t[layers - 2], &ch.t[layers - 1])?;
+        let t: &[&mut [Float]] = &ch.t;
+
+        // The base: `T'_last = T'_above + rise`, in changes.
+        {
+            let (above, last): (&[Float], &[Float]) = (&t[layers - 2][..m], &t[layers - 1][..m]);
+            let rise = &self.edges.rise[f0..f0 + m];
+            ch.p[layers - 1].fill(1.0);
+            let out: &mut [Float] = &mut ch.s[layers - 1][..m];
+            for j in 0..m {
+                out[j] = (above[j] - last[j]) + rise[j];
+            }
+        }
+        let mut rhs = vec![0.0 as Float; m];
+        for i in (1..layers - 1).rev() {
+            let (lo, hi) = rates.layer(i, &t[i - 1], &t[i])?;
+            let (lo, hi): (&[Float], &[Float]) = (&lo[..m], &hi[..m]);
+            let (above, here, below): (&[Float], &[Float], &[Float]) = (&t[i - 1][..m], &t[i][..m], &t[i + 1][..m]);
+            let rhs: &mut [Float] = &mut rhs[..m];
+            for j in 0..m {
+                rhs[j] = self.c * (lo[j] * (above[j] - here[j]) + hi[j] * (below[j] - here[j]));
+            }
+            if self.two_steps {
+                let before: &[Float] = &self.before[i * facets + f0..i * facets + f0 + m];
+                for j in 0..m {
+                    rhs[j] += self.w * (here[j] - before[j]);
+                }
+            }
+            let (p_up, p_down) = ch.p.split_at_mut(i + 1);
+            let (s_up, s_down) = ch.s.split_at_mut(i + 1);
+            let (p_here, p_below): (&mut [Float], &[Float]) = (&mut p_up[i][..m], &p_down[0][..m]);
+            let (s_here, s_below): (&mut [Float], &[Float]) = (&mut s_up[i][..m], &s_down[0][..m]);
+            for j in 0..m {
+                let (gl, gh) = (self.gamma * lo[j], self.gamma * hi[j]);
+                let den = 1.0 + gl + gh * (1.0 - p_below[j]);
+                p_here[j] = gl / den;
+                s_here[j] = (rhs[j] + gh * s_below[j]) / den;
+            }
+        }
+        drop(rates);
+
+        // The surface's change: from what is given, or from the balance
+        // with the gradient written from the surface's temperature alone,
+        //
+        //   -3 T0' + 4 T1' - T2'  =  a T0' + b
+        ch.change.clear();
+        ch.change.resize(m, 0.0);
+        match self.surface {
+            Surface::Temperature(v) => {
+                for (j, o) in ch.change.iter_mut().enumerate() {
+                    *o = v[f0 + j] - t[0][j];
+                }
+            }
+            Surface::Flux(q) => {
+                let (p1, s1): (&[Float], &[Float]) = (&ch.p[1], &ch.s[1]);
+                let (p2, s2): (&[Float], &[Float]) = (&ch.p[2], &ch.s[2]);
+                let (t0, t1, t2): (&[Float], &[Float], &[Float]) = (&t[0], &t[1], &t[2]);
+                for j in 0..m {
+                    let f = f0 + j;
+                    let a = -3.0 + p1[j] * (4.0 - p2[j]);
+                    let b = (-3.0 * t0[j] + 4.0 * t1[j] - t2[j]) - a * t0[j] + s1[j] * (4.0 - p2[j]) - s2[j];
+                    ch.change[j] = self.edges.balance(f, t0[j], q[f], a, b)? - t0[j];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// From the top down, each change added to its temperature.
+    fn apply(&self, ch: &mut Chunk<'_>) {
+        let layers = self.layers;
+        let m = ch.change.len();
+        let change: &mut [Float] = &mut ch.change[..m];
+        {
+            let top: &mut [Float] = &mut ch.t[0][..m];
+            for j in 0..m {
+                top[j] += change[j];
+            }
+        }
+        for i in 1..layers {
+            let (p, s): (&[Float], &[Float]) = (&ch.p[i][..m], &ch.s[i][..m]);
+            let (here, rest): (&mut [Float], &mut [Float]) = (&mut ch.t[i][..m], &mut ch.rest[i][..m]);
+            // The base holds no heat: it follows the layer above it.
+            let carry = i < layers - 1;
+            for j in 0..m {
+                let d = p[j] * change[j] + s[j];
+                change[j] = d;
+                let v = here[j];
+                if carry {
+                    let step = d + rest[j];
+                    let next = v + step;
+                    rest[j] = step - (next - v);
+                    here[j] = next;
+                } else {
+                    here[j] = v + d;
+                }
+            }
+        }
     }
 }
 
@@ -677,7 +819,7 @@ impl Edges {
 
 /// A ground's rates for the implicit elimination, a layer at a time from
 /// the base up: `lo_i = k_{i-1/2} / (rho c_i dz^2)` and `hi_i = k_{i+1/2} /
-/// (rho c_i dz^2)`, per facet. One material gives one number for all; a
+/// (rho c_i dz^2)`, per facet of a share. One material gives one number for all; a
 /// `Ground` gives each layer and facet its own, its laws read at the
 /// temperatures as they stand.
 struct Rates<'a> {
@@ -688,7 +830,12 @@ struct Rates<'a> {
 }
 
 struct GroundRates<'a> {
-    g: GroundView<'a>,
+    conductivity: ndarray::ArrayView2<'a, Float>,
+    density: ndarray::ArrayView2<'a, Float>,
+    heat_capacity: ndarray::ArrayView2<'a, Float>,
+    laws: Laws,
+    /// The facets these rates are for.
+    range: std::ops::Range<usize>,
     inv_dz2: Float,
     /// This layer's conductivity, and that of its boundary below.
     k_here: Vec<Float>,
@@ -697,10 +844,13 @@ struct GroundRates<'a> {
 }
 
 impl<'a> Rates<'a> {
-    fn new(thermal: Thermal<'a>, facets: usize, layers: usize, dz: Float, t: &[Float]) -> Result<Self> {
-        let zeros = || vec![0.0 as Float; facets];
+    /// The rates of the facets `range`, from the two last layers' pieces
+    /// of the temperatures, `above` and `last`.
+    fn new(thermal: Material<'a>, range: std::ops::Range<usize>, layers: usize, dz: Float, above: &[Float], last: &[Float]) -> Result<Self> {
+        let m = range.len();
+        let zeros = || vec![0.0 as Float; m];
         match thermal {
-            Thermal::Body(prop) => {
+            Material::Body(prop) => {
                 if !(prop.diffusivity > 0.0) {
                     bail!(
                         "the diffusivity is {}: compute it from the thermal inertia first, with compute_conductivity_diffusivity()",
@@ -708,38 +858,41 @@ impl<'a> Rates<'a> {
                     );
                 }
                 let r = prop.diffusivity / (dz * dz);
-                Ok(Self { facets, lo: vec![r; facets], hi: vec![r; facets], ground: None })
+                Ok(Self { facets: m, lo: vec![r; m], hi: vec![r; m], ground: None })
             }
-            Thermal::Ground(g) => {
-                let mut bufs = [RowBuf::new(facets), RowBuf::new(facets), RowBuf::new(facets)];
-                let laws = g.laws;
+            Material::Ground { conductivity, density, heat_capacity, laws } => {
+                let mut bufs = [RowBuf::new(m), RowBuf::new(m), RowBuf::new(m)];
                 let (mut k_here, mut face_below) = (zeros(), zeros());
                 {
                     // The two last layers, each at its temperature.
-                    let (above, last) = (&t[(layers - 2) * facets..(layers - 1) * facets], &t[(layers - 1) * facets..]);
                     let [b0, b1, _] = &mut bufs;
-                    let (k_above, k_last) = (row_of(&g.conductivity, layers - 2, facets, b0), row_of(&g.conductivity, layers - 1, facets, b1));
-                    for f in 0..facets {
+                    let (k_above, k_last) = (row_part(&conductivity, layers - 2, range.clone(), b0), row_part(&conductivity, layers - 1, range.clone(), b1));
+                    for f in 0..m {
                         k_here[f] = k_above[f] * laws.conductivity(above[f]);
                         face_below[f] = harmonic(k_here[f], k_last[f] * laws.conductivity(last[f]));
                     }
                 }
-                Ok(Self { facets, lo: zeros(), hi: zeros(), ground: Some(GroundRates { g, inv_dz2: 1.0 / (dz * dz), k_here, face_below, bufs }) })
+                Ok(Self {
+                    facets: m,
+                    lo: zeros(),
+                    hi: zeros(),
+                    ground: Some(GroundRates { conductivity, density, heat_capacity, laws, range, inv_dz2: 1.0 / (dz * dz), k_here, face_below, bufs }),
+                })
             }
         }
     }
 
     /// Layer `i`'s two rates, the layers asked for from the last but one up
-    /// to the first, each once.
-    fn layer(&mut self, i: usize, t: &[Float]) -> Result<(&[Float], &[Float])> {
+    /// to the first, each once; `above` and `here` the pieces of layers `i
+    /// - 1` and `i` of the temperatures.
+    fn layer(&mut self, i: usize, above: &[Float], here: &[Float]) -> Result<(&[Float], &[Float])> {
         let facets = self.facets;
-        if let Some(GroundRates { g, inv_dz2, k_here, face_below, bufs }) = &mut self.ground {
-            let laws = g.laws;
+        if let Some(GroundRates { conductivity, density, heat_capacity, laws, range, inv_dz2, k_here, face_below, bufs }) = &mut self.ground {
+            let laws = *laws;
             let [b_k, b_rho, b_c] = bufs;
-            let k_up = row_of(&g.conductivity, i - 1, facets, b_k);
-            let rho = row_of(&g.density, i, facets, b_rho);
-            let c = row_of(&g.heat_capacity, i, facets, b_c);
-            let (above, here) = (&t[(i - 1) * facets..i * facets], &t[i * facets..(i + 1) * facets]);
+            let k_up = row_part(conductivity, i - 1, range.clone(), b_k);
+            let rho = row_part(density, i, range.clone(), b_rho);
+            let c = row_part(heat_capacity, i, range.clone(), b_c);
             let (lo, hi) = (&mut self.lo[..facets], &mut self.hi[..facets]);
             let (k_here, face_below) = (&mut k_here[..facets], &mut face_below[..facets]);
             let (mut lowest, mut most) = (0.0 as Float, 0.0 as Float);
@@ -1027,7 +1180,7 @@ pub(crate) mod py {
 mod tests {
     use ndarray::{Array1, Array2, s};
 
-    use super::super::core::{Ground, bottom_flux, columns, flux_bc, heat_conduction, stability_maxdt};
+    use super::super::core::{Ground, GroundView, bottom_flux, columns, flux_bc, heat_conduction, stability_maxdt};
     use super::super::properties::{Properties, skin_depth_1, skin_depth_2pi};
     use super::*;
 
@@ -1268,6 +1421,135 @@ mod tests {
     /// equal layers ten a skin depth and on a graded column of 18. The
     /// budgets are what each measures with a third over; the second-order
     /// schemes are at what the layers themselves allow, 0.044 K and 0.15 K.
+    /// The implicit schemes' columns, stepped on threads a share of the facets each, against the same steps on
+    /// one thread: the same temperatures, to the bit, for one material and for a ground whose every column,
+    /// layer and law differs, Newton's iterations included.
+    #[test]
+    fn implicit_steps_on_threads_are_one_threads_to_the_bit() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (layers, facets) = (14, 2600);
+        assert!(shares(facets, true).len() > 2 || rayon::current_num_threads() == 1);
+        let prop = material(250.0);
+        // A `Ground` keeps a `RefCell`: each thread pool's closure makes its own.
+        let make_ground = |prop: &Properties| {
+            let mut ground = Ground::new(prop, layers, facets).unwrap();
+            ground.laws = Laws::MOON;
+            for f in 0..facets {
+                ground.albedo[f] = 0.05 + 0.1 * ((f * 7) % 11) as Float / 11.0;
+                ground.emissivity[f] = 0.85 + 0.1 * ((f * 3) % 5) as Float / 5.0;
+                for i in 0..layers {
+                    let x = ((f * 13 + i * 5) % 17) as Float / 17.0;
+                    ground.conductivity[[i, f]] = 0.002 + 0.01 * x;
+                    ground.density[[i, f]] = 1100.0 + 600.0 * x;
+                    ground.heat_capacity[[i, f]] = 500.0 + 300.0 * (1.0 - x);
+                }
+            }
+            ground
+        };
+        let start = || {
+            let mut t = columns(layers, facets, 200.0);
+            for f in 0..facets {
+                for i in 0..layers {
+                    t[[i, f]] = 150.0 + 180.0 * (((f * 31 + i * 7) % 97) as Float / 97.0);
+                }
+            }
+            t
+        };
+        let flux: Array1<Float> = (0..facets).map(|f| 400.0 * (((f * 17) % 23) as Float / 23.0)).collect();
+        let surface: Array1<Float> = (0..facets).map(|f| 120.0 + 200.0 * (((f * 19) % 29) as Float / 29.0)).collect();
+        let dz = 0.004;
+        for scheme in [Scheme::BackwardEuler, Scheme::CrankNicolson, Scheme::Bdf2] {
+            for ground_too in [false, true] {
+                for given in [false, true] {
+                    let run = |parallel: bool| {
+                        let ground = make_ground(&prop);
+                        let mut t = start();
+                        let mut stepper = Stepper::new(scheme);
+                        stepper.parallel = parallel;
+                        stepper.newton.iterations = 6;
+                        for k in 0..12 {
+                            // Steps of two lengths, for BDF2's ratio.
+                            let dt = if k % 5 == 4 { 70.0 } else { 40.0 };
+                            let s = if given { Surface::Temperature(surface.view()) } else { Surface::Flux(flux.view()) };
+                            if ground_too {
+                                stepper.step(t.view_mut(), s, ground.view(), dt, dz, 0.02).unwrap();
+                            } else {
+                                stepper.step(t.view_mut(), s, &prop, dt, dz, 0.02).unwrap();
+                            }
+                        }
+                        t
+                    };
+                    let (one, many) = pool.install(|| (run(false), run(true)));
+                    let differ = one.iter().zip(many.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(differ, 0, "{scheme:?}, ground {ground_too}, temperature given {given}: {differ} values differ");
+                    assert!(one.iter().all(|v| v.is_finite()));
+                }
+            }
+        }
+    }
+
+    /// An error on one share leaves every column as it was, the others' included.
+    #[test]
+    fn an_error_on_threads_leaves_every_column_as_it_was() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (layers, facets) = (8, 3000);
+        let prop = material(250.0);
+        let mut t = columns(layers, facets, 200.0);
+        let kept = t.clone();
+        let flux = Array1::from_elem(facets, 300.0 as Float);
+        let mut stepper = Stepper::new(Scheme::CrankNicolson);
+        let result = pool.install(|| {
+            let mut ground = Ground::new(&prop, layers, facets).unwrap();
+            ground.density[[3, 2900]] = -1.0;
+            stepper.step(t.view_mut(), Surface::Flux(flux.view()), ground.view(), 60.0, 0.004, 0.0)
+        });
+        assert!(result.is_err());
+        assert!(t.iter().zip(kept.iter()).all(|(a, b)| a.to_bits() == b.to_bits()), "an error left the temperatures changed");
+    }
+
+    /// How long a step of Crank-Nicolson takes on one thread and on the threads there are, for columns as
+    /// many as the craters of a body of 13,643 facets with 36 elements each. Run by hand:
+    /// `cargo test --release --lib implicit_steps_on_threads_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn implicit_steps_on_threads_time() {
+        let (layers, facets) = (48, 13_643 * 36);
+        let prop = material(500.0);
+        let flux: Array1<Float> = (0..facets).map(|f| 400.0 * (((f * 17) % 23) as Float / 23.0)).collect();
+        for ground_too in [false, true] {
+            let ground = Ground::new(&prop, layers, facets).unwrap();
+            for parallel in [false, true] {
+                let mut t = columns(layers, facets, 200.0);
+                let mut stepper = Stepper::new(Scheme::CrankNicolson);
+                stepper.parallel = parallel;
+                let step = |stepper: &mut Stepper, t: &mut Array2<Float>| {
+                    if ground_too {
+                        stepper.step(t.view_mut(), Surface::Flux(flux.view()), ground.view(), 60.0, 0.004, 0.0).unwrap();
+                    } else {
+                        stepper.step(t.view_mut(), Surface::Flux(flux.view()), &prop, 60.0, 0.004, 0.0).unwrap();
+                    }
+                };
+                step(&mut stepper, &mut t);
+                let mut times = Vec::new();
+                for _ in 0..7 {
+                    let clock = std::time::Instant::now();
+                    for _ in 0..4 {
+                        step(&mut stepper, &mut t);
+                    }
+                    times.push(clock.elapsed().as_secs_f64() / 4.0);
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                println!(
+                    "crank-nicolson, {} columns x {layers} layers, {}, {} thread(s): {:.1} ms a step (median of 7)",
+                    facets,
+                    if ground_too { "a ground" } else { "one material" },
+                    if parallel { rayon::current_num_threads() } else { 1 },
+                    1e3 * times[3]
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_scheme_follows_the_wave() {
         let prop = material(320.0);

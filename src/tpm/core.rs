@@ -1682,6 +1682,32 @@ pub(super) fn row_of<'s>(a: &'s ArrayView2<'_, Float>, i: usize, facets: usize, 
     &buf.values
 }
 
+/// `row_of` for the facets `range` alone: the values of those facets, from
+/// the array's own row where it can, else from `buf`.
+pub(super) fn row_part<'s>(a: &'s ArrayView2<'_, Float>, i: usize, range: std::ops::Range<usize>, buf: &'s mut RowBuf) -> &'s [Float] {
+    let r = GroundView::layer(a, i);
+    let m = range.len();
+    if buf.values.len() != m {
+        buf.values.clear();
+        buf.values.resize(m, 0.0);
+        buf.holds = None;
+    }
+    if r.len() == 1 {
+        if buf.holds != Some(r[0]) {
+            buf.values.fill(r[0]);
+            buf.holds = Some(r[0]);
+        }
+        return &buf.values;
+    }
+    let part = r.slice_move(ndarray::s![range]);
+    if let Some(values) = part.to_slice() {
+        return values;
+    }
+    buf.values.iter_mut().zip(part.iter()).for_each(|(o, &v)| *o = v);
+    buf.holds = None;
+    &buf.values
+}
+
 #[cfg(feature = "python")]
 pub(crate) mod py {
     use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray};
