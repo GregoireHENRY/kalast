@@ -383,6 +383,19 @@ impl<'a> From<GroundView<'a>> for Thermal<'a> {
 /// `insolation`, and `step_sun` and `insolate` on the GPU. What facets send
 /// to one another (`exchange`) and the craters of a rough surface take the
 /// albedo at normal incidence.
+///
+/// Or, with `lommel_seeliger`, the share of the sunlight that a surface
+/// scattering by the Lommel-Seeliger law sends back to the sky, its
+/// directional-hemispherical reflectance, kept to `A0` at normal incidence
+/// (the law of Senshu et al. 2022 for Ryugu):
+///
+/// ```text
+/// I / J = w / (4 pi) cos i / (cos i + cos e)
+/// A(i) = (w / 2) (1 - mu ln(1 + 1 / mu)) = A0 (1 - mu ln(1 + 1 / mu)) / (1 - ln 2),   mu = cos i
+/// ```
+///
+/// which is `w = 2 A0 / (1 - ln 2)`, and `A0 / (1 - ln 2)`, 3.26 `A0`, at
+/// grazing incidence. It takes the place of `[a, b]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Laws {
     /// `chi`: the radiative share of the conduction at 350 K. 0 for none.
@@ -393,6 +406,9 @@ pub struct Laws {
     /// `[a, b]` of the albedo's growth with the angle of incidence. `[0,
     /// 0]` for an albedo that does not change.
     pub albedo: [Float; 2],
+    /// The albedo's growth with the angle of incidence by the
+    /// Lommel-Seeliger law instead of `albedo`'s.
+    pub lommel_seeliger: bool,
 }
 
 impl Laws {
@@ -402,10 +418,11 @@ impl Laws {
         radiative: 2.7,
         heat_capacity: Some([-3.6125, 2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9]),
         albedo: [0.0, 0.0],
+        lommel_seeliger: false,
     };
 
     /// Nothing changes: the default.
-    pub const NONE: Laws = Laws { radiative: 0.0, heat_capacity: None, albedo: [0.0, 0.0] };
+    pub const NONE: Laws = Laws { radiative: 0.0, heat_capacity: None, albedo: [0.0, 0.0], lommel_seeliger: false };
 
     /// `[a, b]` of the Moon's albedo with the angle of incidence (Hayne et
     /// al. 2017, table A1), for `albedo`: not in `MOON`, which is the
@@ -426,6 +443,9 @@ impl Laws {
     /// normal incidence `a0`: `a0` itself without a law, to the bit.
     #[inline(always)]
     pub fn albedo_at(&self, a0: Float, cosi: Float) -> Float {
+        if self.lommel_seeliger {
+            return (a0 * Self::lommel_seeliger_shape(cosi)).min(1.0);
+        }
         if self.albedo == [0.0, 0.0] {
             return a0;
         }
@@ -433,6 +453,17 @@ impl Laws {
         let (x, y) = (i / crate::consts::FRAC_PI_4, i / crate::consts::FRAC_PI_2);
         let y4 = (y * y) * (y * y);
         (a0 + self.albedo[0] * x * x * x + self.albedo[1] * y4 * y4).min(1.0)
+    }
+
+    /// `(1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`: the Lommel-Seeliger law's
+    /// directional-hemispherical reflectance at `mu = cos i` over its value
+    /// at normal incidence. 1 at normal incidence, `1 / (1 - ln 2)` at
+    /// grazing.
+    #[inline(always)]
+    pub fn lommel_seeliger_shape(cosi: Float) -> Float {
+        let mu = cosi.clamp(0.0, 1.0);
+        let r = if mu > 0.0 { 1.0 - mu * (1.0 + 1.0 / mu).ln() } else { 1.0 };
+        r / (1.0 - crate::consts::LN_2)
     }
 
     /// `radiative` from a script: finite and not negative.
@@ -2372,6 +2403,21 @@ use pyo3::prelude::*;
             self.laws.set_albedo(v.map(|(a, b)| [a, b])).map_err(value_error)
         }
 
+        /// Whether the albedo grows with the angle of incidence `i` as the
+        /// share of the sunlight a Lommel-Seeliger surface sends back to the
+        /// sky: `A(i) = A0 (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`, `mu = cos i`,
+        /// `A0` being `albedo` (Senshu et al. 2022). In place of
+        /// `albedo_incidence`; `False`, the default, for none.
+        #[getter]
+        fn albedo_lommel_seeliger(&self) -> bool {
+            self.laws.lommel_seeliger
+        }
+
+        #[setter]
+        fn set_albedo_lommel_seeliger(&mut self, v: bool) {
+            self.laws.lommel_seeliger = v;
+        }
+
         /// The largest stable time step (s) for layers `dz` (m) apart, over
         /// every interior node: `dt (k_{i-1/2} + k_{i+1/2}) / (rho c_i dz^2)
         /// <= 2 s`, `s = 1/2` the limit itself. For one material,
@@ -2613,6 +2659,33 @@ mod tests {
             let budget = if threshold > 1e-2 { 0.05 } else { 4.0 * (Float::EPSILON as f64) * exact };
             assert!((x as f64 - exact).abs() <= budget, "threshold {threshold}: {x} K for {exact} K");
         }
+    }
+
+    /// The Lommel-Seeliger law's albedo is the share of the sunlight such a surface sends back to the sky, its
+    /// directional-hemispherical reflectance, `A0` at normal incidence: against the integral of the law over the
+    /// sky, and its two ends.
+    #[test]
+    fn the_lommel_seeliger_albedo_is_what_the_law_sends_back() {
+        let laws = Laws { lommel_seeliger: true, ..Laws::NONE };
+        let a0 = 0.066 as Float;
+        assert!((laws.albedo_at(a0, 1.0) - a0).abs() <= 2.0 * Float::EPSILON * a0);
+        let grazing = laws.albedo_at(a0, 0.0) as f64;
+        assert!((grazing - a0 as f64 / (1.0 - std::f64::consts::LN_2)).abs() < 1e-5, "{grazing}");
+        // w = 2 A0 / (1 - ln 2); the sky's integral of (w / 4 pi) mu0 / (mu0 + mu) mu dOmega over mu0.
+        let w = 2.0 * a0 as f64 / (1.0 - std::f64::consts::LN_2);
+        for mu0 in [0.05f64, 0.3, 0.7, 0.95] {
+            let n = 20000;
+            let integral: f64 = (0..n).map(|k| {
+                let mu = (k as f64 + 0.5) / n as f64;
+                mu / (mu0 + mu)
+            }).sum::<f64>() / n as f64;
+            let want = w / 2.0 * integral;
+            let got = laws.albedo_at(a0, mu0 as Float) as f64;
+            assert!((got - want).abs() < 2e-5 * want, "cos i {mu0}: {got} for {want}");
+        }
+        // It takes the place of the Moon's law.
+        let both = Laws { albedo: Laws::MOON_ALBEDO, lommel_seeliger: true, ..Laws::NONE };
+        assert_eq!(both.albedo_at(a0, 0.5), laws.albedo_at(a0, 0.5));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //!
 //! The band radiance of each facet's temperature is read where a `GpuRadiance` of the same context leaves it,
 //! Kuehrt's correction is computed for each facet's incidence, emission and azimuth where the surface is rough,
+//! weighted by the facet's lit share where it is known (`1 + s (C - 1)`, as on the CPU),
 //! and the sunlight a facet reflects in the band is added, with its lit share where a `GpuStepper` holds it (the
 //! renderer's shadows, `sim.shadows_into`). The result stays on the GPU, where the thermal image reads it
 //! (`sim.request_thermal_image`): from a stepper's temperatures to the image nothing crosses to the host.
@@ -323,7 +324,7 @@ mod tests {
             &thermal,
             sun,
             det,
-            Some(Rough { crater: &crater, max_emission: bound, max_incidence: sunward }),
+            Some(Rough { crater: &crater, max_emission: bound, max_incidence: sunward, lit: Some(&lit) }),
             Some(Sunlight { irradiance, reflectance: &reflectance, lit: Some(&lit) }),
         )
         .unwrap();

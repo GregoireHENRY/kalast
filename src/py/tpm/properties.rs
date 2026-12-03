@@ -92,6 +92,22 @@ impl Properties {
         self.inner.borrow_mut().laws.set_albedo(v.map(|(a, b)| [a, b])).map_err(crate::tpm::core::py::value_error)
     }
 
+    /// Whether the albedo grows with the angle of incidence `i` as the share
+    /// of the sunlight a Lommel-Seeliger surface sends back to the sky:
+    /// `A(i) = albedo (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`, `mu = cos i`, so
+    /// `albedo` at normal incidence and 3.26 times it at grazing (Senshu et
+    /// al. 2022, for Ryugu). In place of `albedo_incidence`; `False`, the
+    /// default, for none. As `Ground.albedo_lommel_seeliger`.
+    #[getter]
+    fn albedo_lommel_seeliger(&self) -> bool {
+        self.inner.borrow().laws.lommel_seeliger
+    }
+
+    #[setter]
+    fn set_albedo_lommel_seeliger(&self, v: bool) {
+        self.inner.borrow_mut().laws.lommel_seeliger = v;
+    }
+
     /// The largest stable time step (s) of the explicit scheme for layers
     /// `dz` (m) apart, `s = 1/2` its limit. For a material that changes
     /// with temperature (`radiative_conductivity`,

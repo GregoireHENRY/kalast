@@ -33,6 +33,14 @@ class Properties:
     default, for an albedo that does not change. As
     `Ground.albedo_incidence`.
     """
+    albedo_lommel_seeliger: bool
+    """Whether the albedo grows with the angle of incidence `i` as the share
+    of the sunlight a Lommel-Seeliger surface sends back to the sky:
+    `A(i) = albedo (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`, `mu = cos i`, so
+    `albedo` at normal incidence and 3.26 times it at grazing (Senshu et
+    al. 2022, for Ryugu). In place of `albedo_incidence`; `False`, the
+    default, for none. As `Ground.albedo_lommel_seeliger`.
+    """
     def stability_maxdt(self, dz: float, s: float = ..., temperatures: tuple[float, float] | None = ...) -> float:
         """The largest stable time step (s) of the explicit scheme for layers
         `dz` (m) apart, `s = 1/2` its limit. For a material that changes

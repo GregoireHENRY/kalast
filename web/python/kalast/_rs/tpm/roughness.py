@@ -1,9 +1,11 @@
-"""`kalast._rs.tpm.roughness` in the page: the two roughness models, the
-engine's own -- Kuehrt's correction of a facet's radiance (`Crater`,
+"""`kalast._rs.tpm.roughness` in the page: the engine's roughness models --
+Kuehrt's correction of a facet's radiance (`Crater`,
 `src/tpm/roughness.rs`) and a crater of columns under each facet in the
-boundary condition (`CraterColumns`, `src/tpm/craters.rs`)."""
+boundary condition (`CraterColumns`, `src/tpm/craters.rs`). The random
+relief of Senshu et al. (`Relief`, `ReliefColumns`, `ReliefProfiles`,
+`src/tpm/relief.rs`) is not in the page yet: its names say so when used."""
 
-from kalast._rs._page import _fn, _Kept, _like, _per_facet, _rows3, _three
+from kalast._rs._page import _fn, _Kept, _like, _per_facet, _rows3, _three, missing
 from kalast._rs.tpm.core import Ground, _body, _prop
 
 
@@ -142,3 +144,8 @@ class CraterColumns(_Kept):
         return _fn("CraterColumns.radiance", object.__getattribute__(self, "_i"), _direction(observer, "observer"),
                    _per_facet(surface, "surface"), _per_facet(temperature, "temperature"), _prop(prop),
                    None if wavelength is None else float(wavelength))
+
+
+Relief = missing("kalast.tpm.roughness.Relief")
+ReliefColumns = missing("kalast.tpm.roughness.ReliefColumns")
+ReliefProfiles = missing("kalast.tpm.roughness.ReliefProfiles")

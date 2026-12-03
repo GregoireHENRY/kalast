@@ -248,6 +248,9 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let rough = PyModule::new(tpm.py(), "roughness")?;
     rough.add_class::<tpm::roughness::Crater>()?;
     rough.add_class::<crate::tpm::craters::py::CraterColumns>()?;
+    rough.add_class::<crate::tpm::relief::py::Relief>()?;
+    rough.add_class::<crate::tpm::relief::py::ReliefColumns>()?;
+    rough.add_class::<crate::tpm::relief::py::ReliefProfiles>()?;
     pyadd_f!(rough, tpm::roughness::rms_slope_deg);
     pyadd_f!(rough, tpm::roughness::coverage_for_rms_slope_deg);
     tpm.add_submodule(&rough)?;
@@ -261,6 +264,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     gpu.add_class::<tpm::gpu::GpuStepper>()?;
     gpu.add_class::<tpm::gpu::GpuExchange>()?;
     gpu.add_class::<tpm::gpu::GpuCraterColumns>()?;
+    gpu.add_class::<tpm::gpu::GpuReliefColumns>()?;
     gpu.add_class::<tpm::gpu::GpuCrater>()?;
     gpu.add_class::<tpm::gpu::GpuRadiance>()?;
     gpu.add_class::<tpm::gpu::GpuObserved>()?;

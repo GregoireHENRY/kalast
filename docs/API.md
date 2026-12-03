@@ -2111,10 +2111,10 @@ all rays traced. See `notes/2026-11-24_tpm_roughness/`.
 columns, the reflections followed on its own facets only. It computes in the core too, and gives the
 same numbers where the two overlap.
 
-### `kalast.tpm.roughness` — two ways of modelling roughness
+### `kalast.tpm.roughness` — three ways of modelling roughness
 
 Relief smaller than a facet makes a surface beam its heat back toward the Sun and keep it through the night. kalast
-models it two ways, on the same spherical crater (opening angle `gamma_deg`, 180 a hemisphere; `density`, the share
+models it on a spherical crater two ways, and on a random relief of triangles a third (below). The crater ways (opening angle `gamma_deg`, 180 a hemisphere; `density`, the share
 of each facet it covers), each on the CPU and the GPU:
 
 | | `Crater` (Kuehrt) | `CraterColumns` |
@@ -2206,6 +2206,33 @@ app.step()
 img, F = sim.thermal_image()
 ```
 
+**A random relief in the boundary condition** (Senshu et al. 2022; the TPM2 of Shimaki et al. 2020 on Ryugu):
+
+```python
+relief = roughness.Relief(sigma=0.4, level=2, divisions=2, seed=0)   # 2048 triangles, an rms slope of 47 degrees
+relief.compute_views()                                  # the view factors between its triangles, by rays
+rough = roughness.ReliefColumns(normals, relief, density=1.0)       # physics="kalast", or "senshu"
+tr = core.columns(layers, rough.columns, t0)            # triangle k of facet f at f * elements + k
+for _ in range(steps):
+    stepper.step(tr, rough.absorbed(sun, flux, tr[0], prop, lit=lit), rough.ground(prop), dt, dz)
+seen = rough.radiance(observer, t[0], tr[0], prop, band=band)      # per facet, per unit area
+```
+
+| | |
+|---|---|
+| `Relief(sigma=0.4, level=2, divisions=2, seed=0, spread="deviation", periodic=True, samples=4, azimuths=720)` | Senshu et al.'s relief: a patch of 32 x 32 x 2 unit triangles, the vertices of the lattice of side `2**level` moved up or down by a normal law of spread `sigma` times the side, then each triangle cut into four and the middles of its edges moved likewise, `divisions` times. Repeating across the plane, or the bare patch. `Relief.from_heights(heights, spacing, periodic)` takes a relief of one's own |
+| `rms_slope_deg`, `slopes_deg`, `normals`, `areas`, `corners`, `heights`, `area_ratio` | its shape; the rms slope as kalast quotes it for craters: 30, 47 and 52 degrees for `sigma` 0.2, 0.4 and 0.5 |
+| `compute_views(method="rays", rays=1024)`, `view_factors()` | the view factors between its triangles: rays over each one's hemisphere, made reciprocal, the rest to the sky; or `"disc"`, Senshu et al.'s factor between centroids, no sky |
+| `lit(direction, exact=False)` | each triangle's share lit by (or in view of) a direction: from the table of its points' horizons, or by rays at the very azimuth |
+| `reflectance_ratio(sun, observer)` | the relief's reflectance by the Lommel-Seeliger law over a flat surface's: their figure 12 |
+| `ReliefColumns(normals, relief, density=1.0, physics="kalast", thermal=None, scattered=None, reflected=None)` | the relief under each facet, a column under each triangle: `absorbed`, `equilibrium`, `radiance`, `ground` as `CraterColumns`. `"kalast"`: the thermal exchange to every order, the scattered sunlight, what the triangles reflect in what is seen; `"senshu"`: what the others emit absorbed once, nothing scattered |
+| `ReliefProfiles(relief, latitudes_deg, prop, suns, flux, period, rotations=10, layers=100, dz=0.001, scheme="crank-nicolson", physics="kalast")` | TPM2's way: the relief stepped through a day at each latitude (`suns` the Sun's directions over one turn, the body's frame), then `radiance(normals, sun, observer, band=...)` for a facet of any shape by its normal's latitude and local time, `observer` one direction or one a facet |
+| `kalast._rs.tpm.gpu.GpuReliefColumns(rough, prop, layers, dz, scheme, context)` | `ReliefColumns` on the GPU: `step_sun`, `absorbed`, `radiance`, `upload`, `download`, `set_lit`, `set_incoming` as `GpuCraterColumns` |
+
+With `prop.albedo_lommel_seeliger = True` the triangles absorb by Senshu et al.'s Lommel-Seeliger law, each at its own
+incidence. Against their figures: the slopes' histogram and the bulk reflectance of their figures 10 and 12 come out
+of the generator read as a standard deviation (`notes/2026-12-03_relief_columns/`).
+
 A rough surface and the sunlight the surface reflects in the band go into
 `L` before the image or the flux is made:
 
@@ -2216,8 +2243,9 @@ L = radiance.observed(normals, band(surface), sun, det, crater=roughness.Crater(
 ```
 
 `L = R L_T + rho E cos(i) lit / pi`: `R` is Kuehrt's correction for each
-facet's incidence, emission and azimuth, and the second term what a
-Lambertian facet of reflectance `rho` sends back. `sun` and `det` are the
+facet's incidence, emission and azimuth, `1 + lit (C - 1)` of a facet's
+correction `C` in full sunlight, so that a facet in shadow takes none of it,
+and the second term what a Lambertian facet of reflectance `rho` sends back. `sun` and `det` are the
 directions of the Sun and of the observer in the normals' frame. The
 correction is applied where the emission angle is under `max_emission_deg`
 (75) and the incidence under `max_incidence_deg` (85), and left at 1 beyond:

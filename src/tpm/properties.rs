@@ -214,6 +214,9 @@ impl std::fmt::Debug for Properties {
         if let Some(c) = self.laws.heat_capacity {
             write!(f, ", heat_capacity_polynomial={c:?}")?;
         }
+        if self.laws.lommel_seeliger {
+            write!(f, ", albedo_lommel_seeliger=True")?;
+        }
         if self.laws.albedo != [0.0, 0.0] {
             write!(f, ", albedo_incidence=({}, {})", self.laws.albedo[0], self.laws.albedo[1])?;
         }

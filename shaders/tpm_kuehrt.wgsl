@@ -7,7 +7,8 @@
 //
 // A second entry, `observed`, gives what each facet sends toward an observer in a band, as a pixel sees it
 // (`tpm::observe::observed` on the CPU): the band radiance of its temperature, times the correction where the
-// surface is rough and the emission under its bound, plus the sunlight it reflects.
+// surface is rough and the emission under its bound, weighted by the facet's lit share, plus the sunlight it
+// reflects.
 
 struct Params {
     sun: vec3<f32>,
@@ -199,6 +200,10 @@ fn observed(@builtin(global_invocation_id) gid: vec3<u32>) {
     var r = 1.0;
     if (p.rough == 1u && cos(g.y) > p.cos_max_emission && cos(g.x) > p.cos_max_incidence) {
         r = ratio(g);
+        // The ratio is a crater's in sunlight: a facet in shadow takes none of it, `1 + s (C - 1)`.
+        if (p.lit_on == 1u) {
+            r = 1.0 + lit[k] * (r - 1.0);
+        }
     }
     var v = r * thermal[k * p.band_stride + p.band];
     if (p.irradiance > 0.0) {

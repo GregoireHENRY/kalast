@@ -525,6 +525,136 @@ impl GpuCraterColumns {
     }
 }
 
+/// Roughness in the boundary condition on the GPU: the twin of `kalast.tpm.roughness.ReliefColumns`, the random
+/// relief of Senshu et al. (2022) under each facet.
+///
+/// ```python
+/// relief = roughness.Relief(sigma=0.4); relief.compute_views()
+/// rough = roughness.ReliefColumns(normals, relief)
+/// ctx = GpuContext()
+/// flat = GpuStepper(prop, layers, facets, dz, scheme="crank-nicolson", context=ctx)     # the facets' flat parts
+/// gpu = GpuReliefColumns(rough, prop, layers, dz, scheme="crank-nicolson", context=ctx) # their reliefs' triangles
+/// gpu.upload(core.columns(layers, rough.columns, t0))
+/// for _ in range(steps):
+///     gpu.step_sun(sun, flux, dt)          # sun: the direction (body frame), flux: W/m2 at the body
+/// seen = gpu.radiance(observer, flat, wavelength=10e-6)
+/// ```
+///
+/// Before each step the relief's passes read the triangles' surfaces where the stepper keeps them and write what
+/// each absorbs where it reads it, the exchange inside the relief followed by a fixed number of bounces: nothing
+/// crosses to the host.
+#[pyo3::pyclass(unsendable, name = "GpuReliefColumns", module = "kalast._rs.tpm.gpu")]
+pub struct GpuReliefColumns {
+    pub(crate) inner: crate::tpm::gpu_relief::GpuReliefColumns,
+}
+
+#[pyo3::pymethods]
+impl GpuReliefColumns {
+    /// The columns of `relief`'s triangles (a `ReliefColumns`), `layers` deep and `dz` (m) apart, each with its
+    /// facet's column of `prop` (`Properties`, or a `Ground` of the facets), stepped by `scheme`.
+    #[new]
+    #[pyo3(signature = (relief, prop: "Properties | Ground", layers, dz, scheme="crank-nicolson", stages=1,
+                        newton_threshold=None, newton_iterations=None, context=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        relief: PyRef<'_, crate::tpm::relief::py::ReliefColumns>,
+        prop: &Bound<'_, PyAny>,
+        layers: usize,
+        dz: crate::Float,
+        scheme: &str,
+        stages: usize,
+        newton_threshold: Option<crate::Float>,
+        newton_iterations: Option<usize>,
+        context: Option<GpuContext>,
+    ) -> PyResult<Self> {
+        use crate::tpm::core::Newton;
+        let value_error = crate::tpm::core::py::value_error;
+        let scheme = crate::tpm::stepper::Scheme::named(scheme, stages).map_err(value_error)?;
+        let newton = Newton { threshold: newton_threshold.unwrap_or(Newton::default().threshold), iterations: newton_iterations.unwrap_or(100) };
+        let ctx = match context {
+            Some(c) => c.inner,
+            None => crate::gpu::Context::new().map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+        };
+        with_thermal(prop, |thermal| crate::tpm::gpu_relief::GpuReliefColumns::new(ctx, &relief.inner, layers, dz, thermal, scheme, newton)).map(|inner| Self { inner })
+    }
+
+    /// The triangles' columns, `facets * elements`.
+    #[getter]
+    fn columns(&self) -> usize {
+        self.inner.columns().columns()
+    }
+
+    /// Bounces of the radiosities in a step: what leaves them within 1e-7 of their sum to every order.
+    #[getter]
+    fn rounds(&self) -> usize {
+        self.inner.rounds()
+    }
+
+    /// The triangles' temperatures, `(layers, columns)` as `core.columns` makes them.
+    fn upload(&mut self, t: numpy::PyReadonlyArray2<'_, crate::Float>) -> PyResult<()> {
+        self.inner.upload(t.as_array()).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The triangles' temperatures, `(layers, columns)`. Blocks on a readback.
+    fn download<'py>(&self, py: Python<'py>) -> pyo3::Bound<'py, numpy::PyArray2<crate::Float>> {
+        self.inner.download().into_pyarray(py)
+    }
+
+    /// The heat flow that enters the base of every column from below (W/m2).
+    fn set_bottom_flux(&mut self, q: crate::Float) -> PyResult<()> {
+        self.inner.stepper().set_bottom_flux(q).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// Each facet's lit fraction: the shadows cast on it by the body and by others. 1 by default.
+    fn set_lit(&mut self, lit: numpy::PyReadonlyArray1<'_, f32>) -> PyResult<()> {
+        self.inner.set_lit(lit.as_slice()?).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What other facets send to each facet, as `exchange.absorbed` gives it to a flat facet (W/m2): both
+    /// arrays, or neither to send nothing.
+    #[pyo3(signature = (scattered=None, thermal=None))]
+    fn set_incoming(&mut self, scattered: Option<numpy::PyReadonlyArray1<'_, f32>>, thermal: Option<numpy::PyReadonlyArray1<'_, f32>>) -> PyResult<()> {
+        let value_error = crate::tpm::core::py::value_error;
+        match (scattered, thermal) {
+            (None, None) => self.inner.set_incoming(None).map_err(value_error),
+            (Some(s), Some(t)) => self.inner.set_incoming(Some((s.as_slice()?, t.as_slice()?))).map_err(value_error),
+            _ => Err(pyo3::exceptions::PyValueError::new_err("both of scattered and thermal, or neither")),
+        }
+    }
+
+    /// One step of `dt` (s): what each triangle absorbs from the sunlight `flux` (W/m2 at the body) in the
+    /// direction `sun` (the body's frame) and from its relief, then the columns. Does not block.
+    fn step_sun(&mut self, sun: [f32; 3], flux: f32, dt: crate::Float) -> PyResult<()> {
+        self.inner.step_sun(sun, flux, dt).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each triangle absorbs (W/m2), `(columns,)`, for the surfaces as they stand: for a comparison with
+    /// `ReliefColumns.absorbed`. Blocks on a readback.
+    fn absorbed<'py>(&mut self, py: Python<'py>, sun: [f32; 3], flux: f32) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let out = self.inner.absorbed(sun, flux).map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+
+    /// What each facet sends toward the observer in the direction `observer` (the body's frame), per unit of
+    /// its area, `(facets,)`: `ReliefColumns.radiance`, the flat parts read from `flat`, a `GpuStepper` of the
+    /// facets on the same context. At `wavelength` (m), or over all wavelengths for `None`. Blocks.
+    #[pyo3(signature = (observer, flat, wavelength=None))]
+    fn radiance<'py>(&self, py: Python<'py>, observer: [f32; 3], flat: PyRef<'_, GpuStepper>, wavelength: Option<f32>) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
+        let out = self.inner.radiance(observer, &flat.inner, wavelength).map_err(crate::tpm::core::py::value_error)?;
+        Ok(numpy::PyArray1::from_vec(py, out))
+    }
+
+    /// Forget the steps before: BDF2 starts again with a backward-Euler step.
+    fn reset(&mut self) {
+        self.inner.stepper().reset();
+    }
+
+    fn __repr__(&self) -> String {
+        let c = self.inner.columns();
+        format!("GpuReliefColumns({} facets, {} triangles a relief, {} bounces a step)", c.facets(), c.elements(), self.inner.rounds())
+    }
+}
+
 /// Kuehrt's roughness correction on the GPU: the twin of `kalast.tpm.roughness.Crater`, the same quadrature.
 ///
 /// ```python

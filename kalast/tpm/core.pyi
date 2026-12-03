@@ -147,6 +147,13 @@ class Ground:
     computed from the Sun's direction: `solar_bc`, `insolation`, and
     `GpuStepper.step_sun` and `insolate`.
     """
+    albedo_lommel_seeliger: bool
+    """Whether the albedo grows with the angle of incidence `i` as the
+    share of the sunlight a Lommel-Seeliger surface sends back to the
+    sky: `A(i) = A0 (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`, `mu = cos i`,
+    `A0` being `albedo` (Senshu et al. 2022). In place of
+    `albedo_incidence`; `False`, the default, for none.
+    """
     def stability_maxdt(self, dz: float, s: float = ..., temperatures: tuple[float, float] | None = ...) -> float:
         """The largest stable time step (s) for layers `dz` (m) apart, over
         every interior node: `dt (k_{i-1/2} + k_{i+1/2}) / (rho c_i dz^2)

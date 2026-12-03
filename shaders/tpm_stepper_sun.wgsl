@@ -18,7 +18,9 @@ struct Sun {
     // (`Laws::albedo`): zeros for an albedo that does not change.
     albedo_a: f32,
     albedo_b: f32,
-    _pad0: f32,
+    // 1 for the Lommel-Seeliger law's albedo instead (`Laws::lommel_seeliger`):
+    // `A(i) = A0 (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`.
+    lommel_seeliger: f32,
     _pad1: f32,
 };
 
@@ -51,7 +53,13 @@ fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cosi = max(dot(nrm, v / d), 0.0);
     let r = d / sun.au;
     var absorbs = facet_props[f * sun.facet_stride * 2u + 1u];
-    if (sun.albedo_a != 0.0 || sun.albedo_b != 0.0) {
+    if (sun.lommel_seeliger != 0.0) {
+        var r = 1.0;
+        if (cosi > 0.0) {
+            r = 1.0 - cosi * log(1.0 + 1.0 / cosi);
+        }
+        absorbs = max(1.0 - min((1.0 - absorbs) * r / 0.30685281944005469, 1.0), 0.0);
+    } else if (sun.albedo_a != 0.0 || sun.albedo_b != 0.0) {
         let i = acos(clamp(cosi, 0.0, 1.0));
         let x = i / 0.78539816339744831;
         let y = i / 1.5707963267948966;

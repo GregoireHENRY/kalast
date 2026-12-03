@@ -4,7 +4,7 @@
 
 import numpy  # noqa: F401
 import os  # noqa: F401
-from typing import Sequence
+from typing import Any, Sequence
 from kalast.tpm.core import Ground
 from kalast.tpm.properties import Properties
 
@@ -128,6 +128,9 @@ class CraterColumns:
         """
         ...
 
+Relief: Any
+ReliefColumns: Any
+ReliefProfiles: Any
 def coverage_for_rms_slope_deg(rms_deg: float, opening_deg: float) -> float | None:
     """Coverage needed for a given RMS slope (deg) at a crater opening angle
     (deg). `None` when that slope is out of reach at any coverage.

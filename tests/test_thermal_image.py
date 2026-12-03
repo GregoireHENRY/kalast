@@ -145,7 +145,8 @@ ratio = crater.corrections(normals, sun_dir, det_dir)
 emission = numpy.degrees(numpy.arccos(numpy.clip(normals @ (det_dir / numpy.linalg.norm(det_dir)), -1.0, 1.0)))
 incidence = numpy.degrees(numpy.arccos(numpy.clip(normals @ (sun_dir / numpy.linalg.norm(sun_dir)), -1.0, 1.0)))
 applied = (emission < 75.0) & (incidence < 85.0)
-expected = numpy.where(applied, ratio, 1.0) * radiance + 0.05 * irradiance * mu0 * lit / numpy.pi
+# The correction is a crater's in sunlight: a facet of lit share s takes 1 + s (C - 1) of it.
+expected = numpy.where(applied, 1.0 + lit * (ratio - 1.0), 1.0) * radiance + 0.05 * irradiance * mu0 * lit / numpy.pi
 check("a rough surface: Kuehrt's correction under 75 degrees of emission and 85 of incidence, 1 beyond", numpy.allclose(rough, expected, rtol=1e-9),
       f"the correction from {ratio[applied].min():.3f} to {ratio[applied].max():.3f} where applied; up to {ratio[emission < 75.0].max():.0f} near the terminator, left out")
 disc_smooth = rad.disc_flux(positions, indices, plain, sim.camera.pos, lambert=True)

@@ -75,7 +75,9 @@ struct Sun {
     facet_stride: u32,
     /// `Laws::albedo`: the albedo's growth with the angle of incidence.
     albedo: [f32; 2],
-    _pad: [f32; 2],
+    /// `Laws::lommel_seeliger`, 1 or 0.
+    lommel_seeliger: f32,
+    _pad: f32,
 }
 
 /// What a ground gives the shader: three numbers a node, two a facet, its
@@ -117,7 +119,7 @@ impl Uploaded {
                     facet_props: vec![(sigma * prop.emissivity) as f32, (1.0 - prop.albedo) as f32],
                     facet_stride: 0,
                     // A material whose conduction follows laws comes as a ground: here only the albedo's.
-                    laws: Laws { albedo: prop.laws.albedo, ..Laws::NONE },
+                    laws: Laws { albedo: prop.laws.albedo, lommel_seeliger: prop.laws.lommel_seeliger, ..Laws::NONE },
                     euler_limit: super::core::stability_maxdt(prop.diffusivity, dz * dz, 0.5),
                 })
             }
@@ -214,6 +216,8 @@ pub struct GpuStepper {
     lawful: bool,
     /// `Laws::albedo`, for the sunlight computed here.
     albedo_law: [f32; 2],
+    /// `Laws::lommel_seeliger`, for the sunlight computed here.
+    lommel_seeliger: bool,
     /// The step before's length, once BDF2 has taken one.
     before: Option<Float>,
 }
@@ -441,6 +445,7 @@ impl GpuStepper {
             euler_limit: up.euler_limit,
             lawful: !up.laws.is_constant(),
             albedo_law: up.laws.albedo.map(|v| v as f32),
+            lommel_seeliger: up.laws.lommel_seeliger,
             before: None,
             ctx,
         })
@@ -537,6 +542,7 @@ impl GpuStepper {
         self.euler_limit = up.euler_limit;
         self.lawful = !up.laws.is_constant();
         self.albedo_law = up.laws.albedo.map(|v| v as f32);
+        self.lommel_seeliger = up.laws.lommel_seeliger;
         Ok(())
     }
 
@@ -658,7 +664,8 @@ impl GpuStepper {
                 stride: self.stride,
                 facet_stride: self.facet_stride,
                 albedo: self.albedo_law,
-                _pad: [0.0; 2],
+                lommel_seeliger: self.lommel_seeliger as u32 as f32,
+                _pad: 0.0,
             }),
         );
         self.incident_current = true;
@@ -786,6 +793,11 @@ impl GpuStepper {
         self.albedo_law
     }
 
+    /// Whether the sunlight computed here takes the Lommel-Seeliger law's albedo (`Laws::lommel_seeliger`).
+    pub fn albedo_lommel_seeliger(&self) -> bool {
+        self.lommel_seeliger
+    }
+
     /// The lit fraction of each facet, `set_lit`'s: for a pass on the same context that writes it (the
     /// renderer's shadows, `sim.shadows_into`).
     pub(crate) fn lit_buffer(&self) -> &wgpu::Buffer {
@@ -830,7 +842,8 @@ impl GpuStepper {
                 stride: self.stride,
                 facet_stride: self.facet_stride,
                 albedo: self.albedo_law,
-                _pad: [0.0; 2],
+                lommel_seeliger: self.lommel_seeliger as u32 as f32,
+                _pad: 0.0,
             }),
         );
         let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm stepper sunlight") });
@@ -1149,6 +1162,39 @@ mod tests {
         }
         let e = apart(&cpu, &on_gpu.download());
         measured(&format!("the albedo's law in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
+        assert!(e < 5e-3, "{e} K");
+    }
+
+    /// The Lommel-Seeliger law's albedo in the GPU's sunlight, against the CPU's: four facets from facing the Sun
+    /// to nearly edge on, through the shader's own `log`. Not on a software adapter.
+    #[test]
+    fn the_lommel_seeliger_albedo_on_the_gpu_is_the_cpus() {
+        let Some(ctx) = Context::with_functions_of_its_own() else { return };
+        let (layers, dz) = (20, 1.5e-3);
+        let mut prop = material(200.0);
+        prop.albedo = 0.07;
+        prop.laws.lommel_seeliger = true;
+        let au = crate::util::AU as f32;
+        let dau: Float = 1.0;
+        let tilts: [Float; 4] = [0.0, 0.6, 1.2, 1.5];
+        let normals: Vec<f32> = tilts.iter().flat_map(|t| [t.cos() as f32, t.sin() as f32, 0.0]).collect();
+        let cosi = Array1::from_shape_fn(4, |f| tilts[f].cos());
+        let flux = super::super::core::insolation(dau, cosi.view(), None, &prop).unwrap();
+        let unlawful = Array1::from_shape_fn(4, |f| radiation_sun(dau, cosi[f], prop.albedo));
+        assert!(flux[0] == unlawful[0] && flux[3] < unlawful[3], "{flux:?} against {unlawful:?}");
+        let dt = 8.0 * stability_maxdt(prop.diffusivity, dz * dz, 0.5);
+        let mut cpu = columns(layers, 4, 250.0);
+        let mut on_cpu = Stepper::new(Scheme::CrankNicolson);
+        let mut on_gpu = GpuStepper::new(ctx.clone(), layers, 4, dz, &prop, Scheme::CrankNicolson, Newton::default()).unwrap();
+        assert!(on_gpu.albedo_lommel_seeliger());
+        on_gpu.set_geometry(&[0.0; 12], &normals).unwrap();
+        on_gpu.upload(cpu.view()).unwrap();
+        for _ in 0..100 {
+            on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, 0.0).unwrap();
+            on_gpu.step_sun([dau as f32 * au, 0.0, 0.0], au, dt).unwrap();
+        }
+        let e = apart(&cpu, &on_gpu.download());
+        measured(&format!("the Lommel-Seeliger albedo in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
         assert!(e < 5e-3, "{e} K");
     }
 

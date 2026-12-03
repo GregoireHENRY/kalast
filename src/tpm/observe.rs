@@ -48,11 +48,16 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
 ///   observer (`Crater::valid_emission`; 75 degrees is the bound the correction was used with).
 /// - Toward the terminator a flat facet at instantaneous equilibrium goes cold, while the ground of a thermal
 ///   model keeps its heat: the ratio, steady to 85 degrees of incidence (0.7 to 1.25), is 12 to 33 at 89.5.
+///
+/// The ratio is that of a crater in sunlight. A facet that something shadows, its lit share `s` from 0 to 1,
+/// takes `1 + s (C - 1)` of the correction `C`: none in shadow, all of it in full light.
 #[derive(Clone, Copy, Debug)]
 pub struct Rough<'a> {
     pub crater: &'a Crater,
     pub max_emission: f64,
     pub max_incidence: f64,
+    /// Each facet's lit share, where something shadows it: all lit without.
+    pub lit: Option<&'a [f64]>,
 }
 
 impl Rough<'_> {
@@ -79,7 +84,8 @@ pub struct Sunlight<'a> {
 /// ```
 ///
 /// `thermal` each facet's `L_T`, the band radiance of its temperature (`Band::radiance`); `R` Kuehrt's correction
-/// for the facet's incidence, emission and azimuth where `rough` is given; and the sunlight a Lambertian facet of
+/// for the facet's incidence, emission and azimuth where `rough` is given, `1 + s (C - 1)` for a facet of lit
+/// share `s`; and the sunlight a Lambertian facet of
 /// reflectance `rho` sends back under the irradiance `E` at the cosine of incidence `mu0`. `normals`, `sun` and
 /// `det`, the directions of the Sun and of the observer, are in one frame, of any length: one direction for a
 /// body, which is the observer's from afar. The reflected sunlight is the flat facet's: the craters' own
@@ -97,10 +103,18 @@ pub fn observed(normals: &[[f64; 3]], thermal: &[f64], sun: [f64; 3], det: [f64;
     let (Some(s), Some(d)) = (unit(sun), unit(det)) else {
         bail!("the directions of the Sun {sun:?} and of the observer {det:?} must be finite and not zero");
     };
-    if let Some(r) = &rough
-        && !(r.max_emission > 0.0 && r.max_emission.is_finite() && r.max_incidence > 0.0 && r.max_incidence.is_finite())
-    {
-        bail!("the largest emission and incidence angles are {} and {} rad: they must be positive", r.max_emission, r.max_incidence);
+    if let Some(r) = &rough {
+        if !(r.max_emission > 0.0 && r.max_emission.is_finite() && r.max_incidence > 0.0 && r.max_incidence.is_finite()) {
+            bail!("the largest emission and incidence angles are {} and {} rad: they must be positive", r.max_emission, r.max_incidence);
+        }
+        if let Some(lit) = r.lit {
+            if lit.len() != n {
+                bail!("{} lit shares for {n} facets", lit.len());
+            }
+            if let Some(v) = lit.iter().find(|v| !(**v >= 0.0 && **v <= 1.0)) {
+                bail!("a lit share of {v}: from 0 to 1");
+            }
+        }
     }
     if let Some(l) = &sunlight {
         if !(l.irradiance >= 0.0 && l.irradiance.is_finite()) {
@@ -119,7 +133,13 @@ pub fn observed(normals: &[[f64; 3]], thermal: &[f64], sun: [f64; 3], det: [f64;
         .map(|k| {
             let (i, e, psi) = Crater::angles(normals[k], s, d);
             let ratio = match &rough {
-                Some(r) if Crater::valid_emission(e, r.max_emission) && i < r.max_incidence => r.crater.correction(i, e, psi).0,
+                Some(r) if Crater::valid_emission(e, r.max_emission) && i < r.max_incidence => {
+                    let c = r.crater.correction(i, e, psi).0;
+                    match r.lit {
+                        Some(lit) => 1.0 + lit[k] * (c - 1.0),
+                        None => c,
+                    }
+                }
                 _ => 1.0,
             };
             let reflected = sunlight.as_ref().map_or(0.0, |l| {
@@ -369,7 +389,8 @@ pub(crate) mod py {
     /// the terminator, where its flat facet at equilibrium goes cold and the ratio runs away). With
     /// `irradiance`, the Sun's in the band at the body
     /// (`BandRadiance.solar_irradiance(dau)`, W/m2), the sunlight a Lambertian facet sends back: `reflectance`
-    /// one number or one a facet (`1 - emissivity` for a grey surface), `lit` each facet's lit share. The result
+    /// one number or one a facet (`1 - emissivity` for a grey surface). `lit`, each facet's lit share, weighs the
+    /// sunlight it sends back and the correction, `1 + lit (R - 1)`: none for a facet in shadow. The result
     /// goes to `thermal_image`, `disc_flux` (with `lambert`) or `sim.request_thermal_image`; the GPU's twin is
     /// `GpuObserved`.
     #[pyfunction]
@@ -391,7 +412,8 @@ pub(crate) mod py {
         let normals = crate::tpm::craters::py::rows_of(normals, "normals")?;
         let thermal = thermal.as_slice()?.to_vec();
         let crater = crater.map(|c| c.inner);
-        let rough = crater.as_ref().map(|crater| super::Rough { crater, max_emission: max_emission_deg.to_radians(), max_incidence: max_incidence_deg.to_radians() });
+        let lit = lit.as_ref().map(|l| l.as_slice()).transpose()?;
+        let rough = crater.as_ref().map(|crater| super::Rough { crater, max_emission: max_emission_deg.to_radians(), max_incidence: max_incidence_deg.to_radians(), lit });
         let reflectance: Vec<f64> = match reflectance {
             None => Vec::new(),
             Some(r) => match r.extract::<f64>() {
@@ -403,7 +425,6 @@ pub(crate) mod py {
                     .map_err(|_| pyo3::exceptions::PyTypeError::new_err("reflectance must be a number, or one a facet"))?,
             },
         };
-        let lit = lit.as_ref().map(|l| l.as_slice()).transpose()?;
         let sunlight = if irradiance != 0.0 {
             if reflectance.is_empty() {
                 return Err(pyo3::exceptions::PyValueError::new_err("irradiance needs the surface's reflectance in the band: 1 - emissivity for a grey surface"));
@@ -495,7 +516,7 @@ mod tests {
         let crater = Crater { density: 0.5, ..Crater::default() };
         let ratios = crater.corrections(&normals, sun, det);
         for (bound, sunward) in [(Rough::MAX_EMISSION, Rough::MAX_INCIDENCE), (0.5, Rough::MAX_INCIDENCE), (Rough::MAX_EMISSION, 0.3)] {
-            let got = observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: bound, max_incidence: sunward }), None).unwrap();
+            let got = observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: bound, max_incidence: sunward, lit: None }), None).unwrap();
             for k in 0..4 {
                 let (i, e, _) = Crater::angles(normals[k], sun, det);
                 let want = if e < bound && i < sunward { ratios[k] } else { 1.0 } * thermal[k];
@@ -506,13 +527,25 @@ mod tests {
         let grazing = [[(89.5f64).to_radians().sin(), 0.0, (89.5f64).to_radians().cos()]];
         let away = crater.corrections(&grazing, sun, [0.3, 0.1, 1.0])[0];
         assert!(away > 3.0, "{away}");
-        let kept = observed(&grazing, &[5.0], sun, [0.3, 0.1, 1.0], Some(Rough { crater: &crater, max_emission: Rough::MAX_EMISSION, max_incidence: Rough::MAX_INCIDENCE }), None).unwrap();
+        let kept = observed(&grazing, &[5.0], sun, [0.3, 0.1, 1.0], Some(Rough { crater: &crater, max_emission: Rough::MAX_EMISSION, max_incidence: Rough::MAX_INCIDENCE, lit: None }), None).unwrap();
         assert_eq!(kept, vec![5.0]);
         assert!((ratios[0] - 1.0).abs() > 1e-3, "the correction does something at this geometry: {}", ratios[0]);
 
         // Both at once add up.
-        let both = observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: 1.3, max_incidence: 1.4 }), Some(light)).unwrap();
+        let both = observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: 1.3, max_incidence: 1.4, lit: None }), Some(light)).unwrap();
         assert!((both[0] - (ratios[0] * 10.0 + 0.1 * 40.0 / PI)).abs() < 1e-12);
+        // A facet in shadow takes none of the correction, one half lit half of it: `1 + s (C - 1)`.
+        let shares = [0.0, 0.5, 1.0, 0.25];
+        let shaded = observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: 1.3, max_incidence: 1.4, lit: Some(&shares) }), None).unwrap();
+        let plain = observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: 1.3, max_incidence: 1.4, lit: None }), None).unwrap();
+        for k in 0..normals.len() {
+            let c = plain[k] / thermal[k];
+            let want = (1.0 + shares[k] * (c - 1.0)) * thermal[k];
+            assert!((shaded[k] - want).abs() < 1e-12 * thermal[k], "facet {k}: {} for {want}", shaded[k]);
+        }
+        assert_eq!(shaded[0], thermal[0], "in shadow, no correction");
+        assert!(observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: 1.3, max_incidence: 1.4, lit: Some(&[1.0, 2.0, 0.0, 0.5]) }), None).is_err());
+        assert!(observed(&normals, &thermal, sun, det, Some(Rough { crater: &crater, max_emission: 1.3, max_incidence: 1.4, lit: Some(&[1.0]) }), None).is_err());
 
         assert!(observed(&normals, &thermal[..3], sun, det, None, None).is_err());
         assert!(observed(&normals, &thermal, [0.0; 3], det, None, Some(light)).is_err());

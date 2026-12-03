@@ -964,6 +964,7 @@ pub fn function(name: &str, args: &js_sys::Array) -> Result<Option<JsValue>, Str
                 crater,
                 max_emission: num(8, "max_emission_deg").map(f64::to_radians).unwrap_or(observe::Rough::MAX_EMISSION),
                 max_incidence: num(9, "max_incidence_deg").map(f64::to_radians).unwrap_or(observe::Rough::MAX_INCIDENCE),
+                lit: lit.as_deref(),
             });
             let sunlight = if irradiance != 0.0 {
                 if reflectance.is_empty() {
