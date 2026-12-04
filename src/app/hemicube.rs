@@ -526,18 +526,14 @@ impl Hemicube {
                 0,
                 (this * n_facets) as u64 * 4,
             );
+            let mark = crate::gpu::Mark::new(device, queue);
+            mark.copy(&mut encoder);
             queue.submit(Some(encoder.finish()));
 
             // One readback for the whole batch, rather than one per face as
             // the Python prototype did.
             let slice = staging.slice(..(this * n_facets) as u64 * 4);
-            slice.map_async(wgpu::MapMode::Read, |_| {});
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                })
-                .unwrap();
+            mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the hemicube's view factors read back: {e}"));
             {
                 let data = slice.get_mapped_range().unwrap();
                 let fixed: &[u32] = bytemuck::cast_slice(&data);

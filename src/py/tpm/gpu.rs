@@ -2,6 +2,12 @@ use numpy::prelude::*;
 use pyo3::prelude::*;
 use std::sync::Arc;
 
+/// A readback that found the GPU did not run its work (`gpu::Context::read_f32`): a `RuntimeError` saying so,
+/// rather than values it never computed.
+fn gpu_failed(e: anyhow::Error) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!("{e:#}"))
+}
+
 /// A GPU device shared by the compute stages.
 ///
 /// Build one and hand it to both `GpuTpm` and `GpuRadiance` and the
@@ -192,17 +198,17 @@ impl GpuTpm {
         // Reshaped from one flat array rather than built as rows: at 3.1M
         // facets `Vec<Vec<f32>>` means 3.1M allocations, and it dominated the
         // readback until it was measured.
-        let flat = self_.inner.download();
+        let flat = self_.inner.download().map_err(gpu_failed)?;
         numpy::PyArray1::from_slice(py, &flat)
             .reshape([n, m])
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Surface temperature per facet. Also a blocking readback.
-    fn surface<'py>(slf: pyo3::Bound<'py, Self>) -> pyo3::Bound<'py, numpy::PyArray1<f32>> {
+    fn surface<'py>(slf: pyo3::Bound<'py, Self>) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<f32>>> {
         let py = slf.py();
         let self_ = slf.borrow();
-        numpy::PyArray1::from_slice(py, &self_.inner.surface())
+        Ok(numpy::PyArray1::from_slice(py, &self_.inner.surface().map_err(gpu_failed)?))
     }
 }
 
@@ -335,13 +341,13 @@ impl GpuStepper {
 
     /// The temperatures, `(layers, facets)`. Blocks on a readback: for a
     /// result, not for every step.
-    fn download<'py>(&self, py: Python<'py>) -> pyo3::Bound<'py, numpy::PyArray2<crate::Float>> {
-        self.inner.download().into_pyarray(py)
+    fn download<'py>(&self, py: Python<'py>) -> PyResult<pyo3::Bound<'py, numpy::PyArray2<crate::Float>>> {
+        Ok(self.inner.download().map_err(gpu_failed)?.into_pyarray(py))
     }
 
     /// The surface temperatures, one a facet. Also a blocking readback.
-    fn surface<'py>(&self, py: Python<'py>) -> pyo3::Bound<'py, numpy::PyArray1<crate::Float>> {
-        numpy::PyArray1::from_vec(py, self.inner.surface())
+    fn surface<'py>(&self, py: Python<'py>) -> PyResult<pyo3::Bound<'py, numpy::PyArray1<crate::Float>>> {
+        Ok(numpy::PyArray1::from_vec(py, self.inner.surface().map_err(gpu_failed)?))
     }
 
     /// Facet centres and normals in the body's own frame, `(facets, 3)`
@@ -466,8 +472,8 @@ impl GpuCraterColumns {
     }
 
     /// The elements' temperatures, `(layers, columns)`. Blocks on a readback.
-    fn download<'py>(&self, py: Python<'py>) -> pyo3::Bound<'py, numpy::PyArray2<crate::Float>> {
-        self.inner.download().into_pyarray(py)
+    fn download<'py>(&self, py: Python<'py>) -> PyResult<pyo3::Bound<'py, numpy::PyArray2<crate::Float>>> {
+        Ok(self.inner.download().map_err(gpu_failed)?.into_pyarray(py))
     }
 
     /// The heat flow that enters the base of every column from below (W/m2).
@@ -596,8 +602,8 @@ impl GpuReliefColumns {
     }
 
     /// The triangles' temperatures, `(layers, columns)`. Blocks on a readback.
-    fn download<'py>(&self, py: Python<'py>) -> pyo3::Bound<'py, numpy::PyArray2<crate::Float>> {
-        self.inner.download().into_pyarray(py)
+    fn download<'py>(&self, py: Python<'py>) -> PyResult<pyo3::Bound<'py, numpy::PyArray2<crate::Float>>> {
+        Ok(self.inner.download().map_err(gpu_failed)?.into_pyarray(py))
     }
 
     /// The heat flow that enters the base of every column from below (W/m2).
@@ -800,7 +806,7 @@ impl GpuRadiance {
         let self_ = slf.borrow();
         let nb = self_.inner.n_bands() as usize;
         let nf = self_.inner.n_facets() as usize;
-        let flat = self_.inner.compute(front);
+        let flat = self_.inner.compute(front).map_err(gpu_failed)?;
         numpy::PyArray1::from_slice(py, &flat)
             .reshape([nf, nb])
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))

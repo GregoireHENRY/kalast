@@ -360,11 +360,11 @@ impl GpuReliefColumns {
     /// read back. For a comparison: `step_sun` does not read anything back.
     pub fn absorbed(&mut self, sun: [f32; 3], flux: f32) -> Result<Vec<f32>> {
         self.absorb(sun, flux)?;
-        Ok(self.ctx.read_f32(self.stepper.flux_buffer(), &self.readback, self.columns.columns() as u64))
+        self.ctx.read_f32(self.stepper.flux_buffer(), &self.readback, self.columns.columns() as u64)
     }
 
     /// The triangles' temperatures, `(layers, columns)`. Blocking.
-    pub fn download(&self) -> Array2<Float> {
+    pub fn download(&self) -> Result<Array2<Float>> {
         self.stepper.download()
     }
 
@@ -408,7 +408,7 @@ impl GpuReliefColumns {
         );
         self.dispatch_one(&mut encoder, 5, &radiance, self.dispatch_facets);
         self.ctx.queue.submit([encoder.finish()]);
-        Ok(self.ctx.read_f32(&self.seen, &self.readback, self.columns.facets() as u64))
+        self.ctx.read_f32(&self.seen, &self.readback, self.columns.facets() as u64)
     }
 }
 
@@ -526,7 +526,7 @@ mod tests {
             stepper.step(t.view_mut(), Surface::Flux(Array1::from(q.clone()).view()), &prop, dt, dz, 0.0).unwrap();
             gpu.step_sun(sun.map(|v| v as f32), 1000.0, dt).unwrap();
         }
-        let g = gpu.download();
+        let g = gpu.download().unwrap();
         let worst = g.iter().zip(t.iter()).map(|(a, b)| (*a as f64 - *b as f64).abs()).fold(0.0, f64::max);
         let mean = g.iter().zip(t.iter()).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / t.len() as f64;
         if measured() {

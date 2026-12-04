@@ -349,16 +349,12 @@ impl FacetIdPass {
                 depth_or_array_layers: 1,
             },
         );
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
 
         let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the facet ids read back: {e}"));
 
         let data = slice.get_mapped_range().unwrap();
         let mut out = Vec::with_capacity((self.width * self.height) as usize);
@@ -440,10 +436,11 @@ impl FacetIdPass {
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         encoder.copy_buffer_to_buffer(&image, 0, &read, 0, size);
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
         let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the thermal image read back: {e}"));
         let out = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().unwrap()).to_vec();
         read.unmap();
         out
@@ -520,16 +517,12 @@ impl FacetIdPass {
                 depth_or_array_layers: 1,
             },
         );
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
 
         let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the facet under the cursor read back: {e}"));
 
         let data = slice.get_mapped_range().unwrap();
         let id = bytemuck::cast_slice::<u8, u32>(&data[..4])[0];

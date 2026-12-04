@@ -393,12 +393,9 @@ impl Pass {
         if mesh.n_facets() == 0 {
             return vec![];
         }
-        let read = self.facets_submit(device, queue, bindings, mesh);
+        let (read, mark) = self.facets_submit(device, queue, bindings, mesh);
         let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
-            .unwrap();
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the facets' lit fractions read back: {e}"));
         let data = slice.get_mapped_range().unwrap();
         let answer = facets_answer(&data);
         drop(data);
@@ -433,7 +430,7 @@ impl Pass {
             *read = None;
         }
         if read.is_none() {
-            let buffer = self.facets_submit(device, queue, bindings, mesh);
+            let (buffer, _mark) = self.facets_submit(device, queue, bindings, mesh);
             mapped.store(false, Ordering::Release);
             let done = mapped.clone();
             buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| done.store(r.is_ok(), Ordering::Release));
@@ -454,7 +451,7 @@ impl Pass {
         queue: &wgpu::Queue,
         bindings: &super::Bindings,
         mesh: &gpu::MeshBuffer,
-    ) -> wgpu::Buffer {
+    ) -> (wgpu::Buffer, crate::gpu::Mark) {
         let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh);
         let size = out.size();
         let read = device.create_buffer(&wgpu::BufferDescriptor {
@@ -464,8 +461,10 @@ impl Pass {
             mapped_at_creation: false,
         });
         encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
-        read
+        (read, mark)
     }
 
     /// `facets` kept on the GPU: each facet's lit fraction written into each

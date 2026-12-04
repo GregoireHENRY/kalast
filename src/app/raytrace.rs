@@ -641,12 +641,11 @@ impl RayTracing {
             mapped_at_creation: false,
         });
         encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
         let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
-            .unwrap();
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the ray-traced facet shadows read back: {e}"));
         let data = slice.get_mapped_range().unwrap();
         let answer = bytemuck::cast_slice::<u8, f32>(&data).to_vec();
         drop(data);

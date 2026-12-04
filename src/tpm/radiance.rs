@@ -592,7 +592,7 @@ impl GpuRadiance {
         &self.ctx
     }
 
-    pub fn compute(&self, front: usize) -> Vec<f32> {
+    pub fn compute(&self, front: usize) -> anyhow::Result<Vec<f32>> {
         let bind = match &self.tpm_binds {
             Some(b) => &b[front & 1],
             None => &self.own_bind,

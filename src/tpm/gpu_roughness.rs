@@ -142,7 +142,7 @@ impl GpuCrater {
             pass.dispatch_workgroups(gx, gy, 1);
         }
         self.ctx.queue.submit([encoder.finish()]);
-        Ok(self.ctx.read_f32(&out, &readback, n as u64))
+        self.ctx.read_f32(&out, &readback, n as u64)
     }
 
     /// The correction for each `(incidence, emission, psi)` (rad), as `Crater::correction`'s first value.

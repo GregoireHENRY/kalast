@@ -481,7 +481,7 @@ impl GpuTpm {
 
     /// Read the whole state back. Blocking, so call it for snapshots rather
     /// than every step -- the state stays resident otherwise.
-    pub fn download(&self) -> Vec<f32> {
+    pub fn download(&self) -> anyhow::Result<Vec<f32>> {
         let n_total = (self.n_facets as u64) * (self.n_nodes as u64);
         self.ctx
             .read_f32(&self.t[self.front], &self.readback, n_total)
@@ -503,11 +503,11 @@ impl GpuTpm {
     }
 
     /// Surface temperatures only, one per facet.
-    pub fn surface(&self) -> Vec<f32> {
-        let all = self.download();
-        all.iter()
+    pub fn surface(&self) -> anyhow::Result<Vec<f32>> {
+        let all = self.download()?;
+        Ok(all.iter()
             .step_by(self.n_nodes as usize)
             .copied()
-            .collect()
+            .collect())
     }
 }

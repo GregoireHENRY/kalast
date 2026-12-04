@@ -443,10 +443,11 @@ impl Response {
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("response read") });
         encoder.copy_buffer_to_buffer(from, 0, &read, 0, from.size());
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
         let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the response read back: {e}"));
         let data = slice.get_mapped_range().unwrap();
         let values: &[[f32; 4]] = bytemuck::cast_slice(&data);
         let scale = 1.0 / (self.n.0 as f64 * self.n.1 as f64) as f32;

@@ -396,7 +396,7 @@ impl GpuExchange {
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
         }
         self.ctx.queue.submit([encoder.finish()]);
-        let flat = self.ctx.read_f32(&self.out, &self.readback, 2 * n as u64);
+        let flat = self.ctx.read_f32(&self.out, &self.readback, 2 * n as u64)?;
         Ok(Absorbed {
             scattered: (0..n).map(|i| if incident.is_some() { flat[2 * i] as Float } else { 0.0 }).collect(),
             thermal: (0..n).map(|i| if temperature.is_some() { flat[2 * i + 1] as Float } else { 0.0 }).collect(),
@@ -420,7 +420,7 @@ mod tests {
 
     /// A device, or `None` with a word where there is none: these tests then check nothing.
     fn device() -> Option<Arc<Context>> {
-        match Context::new() {
+        match Context::for_tests() {
             Ok(ctx) => Some(ctx),
             Err(e) => {
                 println!("    no GPU here, nothing checked: {e}");
@@ -577,7 +577,7 @@ mod tests {
         }
         let mut worst = 0.0 as Float;
         for (g, (_, t)) in gpu.iter().zip(&cpu) {
-            let d = g.download();
+            let d = g.download().unwrap();
             worst = worst.max(d.iter().zip(t.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, Float::max));
         }
         // The plate facing away is warmed by the other: well over what it would be without.

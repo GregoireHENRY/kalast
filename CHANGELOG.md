@@ -9,6 +9,11 @@ pushed. While betas of a version go out, its section is headed
 `## v<version>-beta`; it becomes `## v<version>` when the version is
 released, and the gate refuses the tag until it has.
 
+## Unreleased
+
+- kalast has a DOI on Zenodo, 10.5281/zenodo.24840634 for all its versions, each release its own: the README gives the reference and a BibTeX entry to cite it.
+- A GPU that did not run its work, or said it failed, now gives an error where its results are read back instead of values it never computed: a `RuntimeError` from the GPU classes' `download()`, `surface()` and other results, and in the UI app an error that stops the frame reading back the lit fractions, the facet ids, the thermal image or the view factors. Some GPUs, on macOS especially, can fail or skip work without saying so.
+
 ## v0.5.17
 
 - kalast can be cited: each release is archived on Zenodo with a DOI, from `CITATION.cff`, whose licence is now one identifier as Zenodo reads it (the code stays MIT or Apache-2.0 at the user's choice). The code is that of v0.5.16.

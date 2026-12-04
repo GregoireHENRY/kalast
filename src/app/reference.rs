@@ -355,10 +355,11 @@ impl Reference {
             pass.dispatch_workgroups(self.size.0.div_ceil(8), self.size.1.div_ceil(8), 1);
         }
         encoder.copy_buffer_to_buffer(&self.histogram, 0, &self.histogram_read, 0, BINS as u64 * 4);
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
         let slice = self.histogram_read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the reference's histogram read back: {e}"));
         let bins: Vec<u32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
         self.histogram_read.unmap();
         let brightest = f32::from_bits(bins[BINS - 1]);
@@ -378,10 +379,11 @@ impl Reference {
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("reference read") });
         encoder.copy_buffer_to_buffer(&self.sums, 0, &read, 0, size);
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit(Some(encoder.finish()));
         let slice = read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the reference's sums read back: {e}"));
         let data = slice.get_mapped_range().unwrap();
         let sums: &[f32] = bytemuck::cast_slice(&data);
         let (mut mean, mut error) = mean_and_error(sums, self.counts, self.size);

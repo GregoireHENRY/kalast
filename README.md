@@ -2,6 +2,8 @@
 
 # kalast
 
+DOI: [10.5281/zenodo.24840634](https://doi.org/10.5281/zenodo.24840634), every version of kalast on Zenodo.
+
 Kalast is a thermophysical model (TPM) for binary asteroids; it applies to
 other airless bodies as well. Kalast is also an image simulator for spacecraft
 cameras, in the visible and in the infrared. Its renderer serves several other
@@ -193,6 +195,27 @@ The UI app can also be started from the kalast python module:
 
 ```sh
 python -m kalast examples/two_spheres/main.py
+```
+
+## Citing kalast
+
+If you use kalast in your work, please cite it:
+
+> G. Henry, *kalast: binary asteroid thermophysical model and image simulator*, Zenodo,
+> doi:[10.5281/zenodo.24840634](https://doi.org/10.5281/zenodo.24840634).
+
+This DOI stands for every version of kalast. Each release also has its own DOI on
+[Zenodo](https://doi.org/10.5281/zenodo.24840634), to cite the version you used.
+
+```bibtex
+@software{henry_kalast,
+  author    = {Henry, Grégoire},
+  title     = {kalast: binary asteroid thermophysical model and image simulator},
+  publisher = {Zenodo},
+  year      = {2026},
+  doi       = {10.5281/zenodo.24840634},
+  url       = {https://doi.org/10.5281/zenodo.24840634}
+}
 ```
 
 ## Credits

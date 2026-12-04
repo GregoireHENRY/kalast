@@ -371,9 +371,11 @@ impl HorizonMap {
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("horizon top") });
         encoder.copy_buffer_to_buffer(&top, 0, &top_read, 0, (1 + tops) * 4);
+        let mark = crate::gpu::Mark::new(device, queue);
+        mark.copy(&mut encoder);
         queue.submit([encoder.finish()]);
-        top_read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        let slice = top_read.slice(..);
+        mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the horizon's tops read back: {e}"));
         let read: Vec<i32> = top_read.slice(..).get_mapped_range().map_or(vec![32767; 1 + tops as usize], |v| bytemuck::cast_slice(&v).to_vec());
         let top = read[0] as f32 / 32767.0;
         // Each cell's highest over the cells a facet's centre can be in from a

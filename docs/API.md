@@ -1221,6 +1221,13 @@ The per-facet queries follow the same rule: **request in `before_render`,
 read in `after_render`.** The flux of what the camera sees arrives a frame
 or two later, tagged with its iteration.
 
+A result the GPU did not compute (a lost device, an error, work it skipped)
+is not handed back: the frame stops with an error saying so, raised from the
+call that ran it (`app.step()`, `app.start()`). This holds for `facet_shadow`,
+`facet_id_map`, the thermal image, `hemicube` and the horizon map; not yet
+for the results gathered over several frames (the ray tracer's lit fractions
+with several bands, the flux of what the camera sees).
+
 ### Per-facet occlusion — feeds the TPM
 
 ```python
@@ -1956,6 +1963,11 @@ t = gpu.download()                     # a readback: for a result, not every ste
 | `set_bottom_flux(q)` | the heat flow entering the base (W/m2) |
 | `set_properties(prop)` | the ground sent again after it was changed |
 | `reset()` | forget the steps before |
+
+A readback (`download()`, `surface()`, and every result a GPU class gives
+back) raises `RuntimeError` when the GPU did not run the work or said it
+failed (a lost device, an error, a command it skipped), rather than return
+values it never computed.
 
 The CPU and the GPU do the same arithmetic in float32 and differ by
 rounding: within 0.0001 K on one material and 0.003 K on a graded ground

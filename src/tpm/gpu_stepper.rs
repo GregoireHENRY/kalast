@@ -582,15 +582,15 @@ impl GpuStepper {
 
     /// The temperatures read back, `(layers, facets)`. Blocking: for a
     /// result, not for every step.
-    pub fn download(&self) -> Array2<Float> {
-        let flat = self.ctx.read_f32(&self.t, &self.readback, (self.layers * self.facets) as u64);
-        Array2::from_shape_fn((self.layers, self.facets), |(i, f)| flat[f * self.layers + i] as Float)
+    pub fn download(&self) -> Result<Array2<Float>> {
+        let flat = self.ctx.read_f32(&self.t, &self.readback, (self.layers * self.facets) as u64)?;
+        Ok(Array2::from_shape_fn((self.layers, self.facets), |(i, f)| flat[f * self.layers + i] as Float))
     }
 
     /// The surface temperatures read back, one a facet. Blocking.
-    pub fn surface(&self) -> Vec<Float> {
-        let flat = self.ctx.read_f32(&self.t, &self.readback, (self.layers * self.facets) as u64);
-        (0..self.facets).map(|f| flat[f * self.layers] as Float).collect()
+    pub fn surface(&self) -> Result<Vec<Float>> {
+        let flat = self.ctx.read_f32(&self.t, &self.readback, (self.layers * self.facets) as u64)?;
+        Ok((0..self.facets).map(|f| flat[f * self.layers] as Float).collect())
     }
 
     /// Facet centres and normals in the body's own frame, flat xyz, for
@@ -880,7 +880,7 @@ mod tests {
     /// A device, or `None` with a word where there is none: these tests
     /// then check nothing.
     fn device() -> Option<Arc<Context>> {
-        match Context::new() {
+        match Context::for_tests() {
             Ok(ctx) => Some(ctx),
             Err(e) => {
                 println!("    no GPU here, nothing checked: {e}");
@@ -945,7 +945,7 @@ mod tests {
             on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), thermal, dt, dz, bottom).unwrap();
             on_gpu.step(&flux.iter().map(|&v| v as f32).collect::<Vec<_>>(), dt).unwrap();
             if (k + 1) % (steps / 10) == 0 {
-                worst = worst.max(apart(&cpu, &on_gpu.download()));
+                worst = worst.max(apart(&cpu, &on_gpu.download().unwrap()));
             }
         }
         (worst, cpu)
@@ -1035,11 +1035,11 @@ mod tests {
                 on_gpu.set_bottom_flux(0.3).unwrap();
                 on_gpu.step_surface(&top.iter().map(|&v| v as f32).collect::<Vec<_>>(), dt).unwrap();
             }
-            let e = apart(&cpu, &on_gpu.download());
+            let e = apart(&cpu, &on_gpu.download().unwrap());
             measured(&format!("a surface given, {}: within {e:.5} K", scheme.name()));
             assert!(e < 5e-3, "{}: {e} K", scheme.name());
             // The surface given is the surface held: the same once both are single precision.
-            assert_eq!(on_gpu.surface().iter().map(|v| *v as f32).collect::<Vec<_>>(), cpu.row(0).iter().map(|v| *v as f32).collect::<Vec<_>>());
+            assert_eq!(on_gpu.surface().unwrap().iter().map(|v| *v as f32).collect::<Vec<_>>(), cpu.row(0).iter().map(|v| *v as f32).collect::<Vec<_>>());
         }
     }
 
@@ -1070,7 +1070,7 @@ mod tests {
                 on_cpu.step(cpu.view_mut(), Surface::Temperature(ndarray::arr1(&top).view()), &prop, dt, dz, 0.0).unwrap();
                 on_gpu.step_surface(&top.map(|v| v as f32), dt).unwrap();
             }
-            let gpu = on_gpu.download();
+            let gpu = on_gpu.download().unwrap();
             let e = apart(&cpu, &gpu);
             // The wave is 0.03 K at the base, twice that against a base that
             // lets no heat through: the base is at the mean.
@@ -1110,7 +1110,7 @@ mod tests {
             on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &ground, dt, dz, 0.0).unwrap();
             on_gpu.step_sun([dau as f32 * au, 0.0, 0.0], au, dt).unwrap();
         }
-        let e = apart(&cpu, &on_gpu.download());
+        let e = apart(&cpu, &on_gpu.download().unwrap());
         measured(&format!("the sunlight computed on the GPU: within {e:.5} K of the CPU given the same flux; surfaces at {:.1?} K", cpu.row(0).to_vec()));
         assert!(e < 5e-3, "{e} K");
         assert!(cpu[[0, 0]] > cpu[[0, 1]] && cpu[[0, 2]] < 200.0 && cpu[[0, 3]] < cpu[[0, 0]]);
@@ -1160,7 +1160,7 @@ mod tests {
             on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, 0.0).unwrap();
             on_gpu.step_sun([dau as f32 * au, 0.0, 0.0], au, dt).unwrap();
         }
-        let e = apart(&cpu, &on_gpu.download());
+        let e = apart(&cpu, &on_gpu.download().unwrap());
         measured(&format!("the albedo's law in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
         assert!(e < 5e-3, "{e} K");
     }
@@ -1193,7 +1193,7 @@ mod tests {
             on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, 0.0).unwrap();
             on_gpu.step_sun([dau as f32 * au, 0.0, 0.0], au, dt).unwrap();
         }
-        let e = apart(&cpu, &on_gpu.download());
+        let e = apart(&cpu, &on_gpu.download().unwrap());
         measured(&format!("the Lommel-Seeliger albedo in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
         assert!(e < 5e-3, "{e} K");
     }
@@ -1225,7 +1225,7 @@ mod tests {
                 on_cpu.step(cpu.view_mut(), Surface::Temperature(surface.view()), &prop, dt, dz, q).unwrap();
                 on_gpu.step_surface(&top, dt).unwrap();
             }
-            let gpu = on_gpu.download();
+            let gpu = on_gpu.download().unwrap();
             // Three layers above the base: millikelvins gained, the same on both.
             let (want, got) = (cpu[[layers - 4, 0]] - 270.0, gpu[[layers - 4, 0]] - 270.0);
             measured(&format!("{}: a layer near the base gained {:.3} mK on the CPU and {:.3} mK on the GPU in 6000 steps", scheme.name(), 1e3 * want, 1e3 * got));

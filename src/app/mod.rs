@@ -1479,7 +1479,7 @@ impl App {
         // are (`sim.gpu_context()`).
         {
             let w = self.window.as_ref().unwrap();
-            self.simulation.borrow_mut().gpu = Some(Arc::new(crate::gpu::Context { device: w.device.clone(), queue: w.queue.clone() }));
+            self.simulation.borrow_mut().gpu = Some(crate::gpu::Context::from_device(w.device.clone(), w.queue.clone()));
         }
         // The canvas gave its size before its GPU was there, which
         // `window_event` could do nothing with: the surface takes it now.

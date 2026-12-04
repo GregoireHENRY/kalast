@@ -224,7 +224,7 @@ impl GpuObserved {
     /// `run`, read back: one value a facet (W/m2/sr).
     pub fn compute(&self, sun: [f32; 3], det: [f32; 3], crater: Option<&Crater>, irradiance: f32, bounds: (f32, f32)) -> Result<Vec<f32>> {
         self.run(sun, det, crater, irradiance, bounds)?;
-        Ok(self.ctx.read_f32(&self.out, &self.readback, self.facets as u64))
+        self.ctx.read_f32(&self.out, &self.readback, self.facets as u64)
     }
 
     /// Where `run` leaves its result, one value a facet: for the thermal image.
