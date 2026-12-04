@@ -8,9 +8,7 @@ authors:
     affiliation: Royal Observatory of Belgium
 version: 0.5.16
 date-released: 2026-12-04
-license:
-  - MIT
-  - Apache-2.0
+license: MIT
 repository-code: "https://github.com/GregoireHENRY/kalast"
 url: "https://kalast.greghy.com"
 abstract: >-
