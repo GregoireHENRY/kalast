@@ -14,6 +14,11 @@
 //! - Lagerros (1996): multiple scattering of thermal radiation.
 //! - Mueller (PhD 2007): multiply scattered flux reaching the detector.
 //!
+//! As coded (read against the papers for Paper I's section 2.7.2, 3 December
+//! 2026): the crater's temperatures are Lagerros (1998) equation 18, the
+//! reflections to all orders in them, and the flux that leaves the crater is
+//! Mueller (2007) equation 3.46; the ratio is Kuehrt et al. (1992) equation 3.
+//!
 //! Released by Ekkehard Kuehrt, 30.11.2015; ported to MATLAB by M. Grott,
 //! reorganised by J.-B. Vincent, adapted at ROB.
 //!
@@ -217,14 +222,16 @@ impl Crater {
         // exactly 90 degrees `cos` returns 6e-17, not 0, so the MATLAB's
         // `flat == 0.0` misses and the ratio runs to the cap.
         //
-        // **Approaching** grazing the divergence is real, not numerical. The
-        // flat reference falls as `cos(e)` while the crater walls still face
-        // the detector, so `R` genuinely grows without bound -- 1.10 at 85
-        // degrees, 1.13 at 89, past 10 by 89.999. The cap at 10 is a modelling
-        // choice inherited from ROB, and it is safe only because the smooth
-        // radiance it multiplies is heading to zero at the same time. Facets
-        // within a degree or so of the limb should not be trusted to better
-        // than that cap.
+        // **Approaching** grazing the growth of `R` is numerical, not physical
+        // (checked on 3 December 2026, notes/2026-12-03_flux_correction_bounds):
+        // everything seen through the opening has the opening's projected area,
+        // which falls as `cos(e)` like the flat reference, so `R` has a finite
+        // limit (about 1.07, 0.68 and 0.53 at 89 degrees for azimuths of 0, 90
+        // and 180 at 30 degrees of incidence). What grows is this quadrature's
+        // error, as the visible part narrows to a sliver along the rim: at 89.9
+        // degrees 8.9, 2.2 and 1.1 at 32, 128 and 512 nodes a side. Toward the
+        // terminator, by contrast, `R` grows for real, the flat reference's
+        // equilibrium temperature collapsing.
         const EPS_COS: f64 = 1.0e-12;
         if det.cos() <= EPS_COS || sun.cos() <= EPS_COS {
             return (1.0, 0.0, 0.0);
@@ -246,24 +253,22 @@ impl Crater {
         // covers, and 1 -- no correction -- is the safe value.
         //
         // **The ratio is returned uncapped, and the caller must bound it.**
-        // As emission approaches grazing the flat reference falls as `cos(e)`
-        // while the crater walls still face the detector, so `R` diverges: 1.13
-        // at 89 degrees, 142 at 89.999, 1.4e4 at 89.99999.
+        // Near grazing emission the computed `R` runs away (142 at 89.999
+        // degrees at 32 nodes), but as the quadrature's error, not as physics:
+        // the physical limit is finite (see `correction`'s comment above).
+        // The default 32 x 32 nodes are within 3.6 % of 512 x 512 below 80
+        // degrees of emission, 8 % from 80 to 85, 13 % from 85 to 88.
         //
-        // Whether that divergence is benign depends entirely on what it
-        // multiplies, and it is easy to get wrong. Against a *flux* it is
-        // harmless -- `R * flat` converges to `density*crater +
-        // (1-density)*flat`, exactly, because the vanishing `cos(e)` cancels.
-        // Against a *radiance*, which is what a rendered pixel carries since
-        // the projected area is already handled by which pixels a facet
-        // covers, it does **not** cancel and the correction runs away. Applied
-        // per pixel with no bound it took a Deimos disc average from 14 to
-        // 63 W/m2/sr, a factor of three past the observation.
-        //
-        // The model is simply not valid there: it assumes the projected area
-        // is `cos(e) A`, while a rough facet at grazing presents walls whose
-        // projected area does not vanish. The ROB sphere maps thresholded
-        // emission at 75 and 85 degrees for this reason. Use
+        // The physical failure is toward the terminator: there the flat
+        // facet's equilibrium temperature collapses and `R` grows for real
+        // (about 1.9 at 89 degrees of incidence, 5.6 at 89.5, at 10 um), an
+        // equilibrium ratio that no longer describes a surface with thermal
+        // inertia, which stays warm. At low phase the facets near the limb are
+        // also near the terminator (incidence near emission, azimuth near 0),
+        // where `R` is 7 at 80 and 80 degrees and 20 at 85 and 85: applied to
+        // a radiance per pixel this took a Deimos disc average from 14 to
+        // 63 W/m2/sr in September. Hence the bounds of 85 degrees of incidence
+        // and 75 of emission, inherited from the ROB maps. Use
         // `Crater::valid_emission` and fall back to 1 beyond it.
         let r = if !r.is_finite() || r == 0.0 { 1.0 } else { r };
         (r, crater, flat)
@@ -302,8 +307,10 @@ impl Crater {
     /// Whether the correction can be trusted at this emission angle.
     ///
     /// The default bound is 75 degrees, the tighter of the two the ROB maps
-    /// used. Beyond it the flat reference is small enough that the ratio is
-    /// dominated by its own vanishing denominator rather than by the crater.
+    /// used. Below 80 degrees the default quadrature is within 3.6 % of a
+    /// converged one; beyond, its error grows toward grazing. At low phase the
+    /// facets past it are also near the terminator, where the equilibrium
+    /// ratio is large and does not hold for a surface with thermal inertia:
     /// Deimos's disc-averaged radiance moved by a factor of three between a
     /// 75 and an 85 degree bound, so this is not a detail.
     pub fn valid_emission(det: f64, max_emission: f64) -> bool {

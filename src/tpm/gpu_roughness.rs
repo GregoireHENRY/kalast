@@ -211,9 +211,9 @@ mod tests {
         }
         // A node of the quadrature lying on the rim's shadow to within the rounding is lit on one side and
         // dark on the other, and these angles, multiples of 5 and 30 degrees, lay the shadow along rows of
-        // nodes. How many fall on the other side is the GPU's own rounding of its sines: one on Apple's
-        // (a thousandth of the integral at 32 by 32 nodes), eight on an Intel one. So: every case within a
-        // row's share, and the bulk of them to the rounding.
+        // nodes. How many fall on the other side is the GPU's own rounding of its sines: none on Apple's
+        // (5.4e-5 at worst, where one node would be a thousandth of the integral at 32 by 32 nodes), eight
+        // on an Intel one. So: every case within a row's share, and the bulk of them to the rounding.
         assert!(worst < row, "{worst} at worst, a row of nodes being {row}");
         assert!(median < 1e-4, "{median} at the median");
     }

@@ -9,15 +9,13 @@ pushed. While betas of a version go out, its section is headed
 `## v<version>-beta`; it becomes `## v<version>` when the version is
 released, and the gate refuses the tag until it has.
 
-## Unreleased
+## v0.5.16
 
 - A third model of roughness, the random relief of Senshu et al. (2022) that Shimaki et al. (2020) fitted to Ryugu as their TPM2: `kalast.tpm.roughness.Relief` makes their relief (or takes one from heights), `ReliefColumns` puts it under each facet with a column of layers under each triangle, lit past the relief and heated by it, in kalast's physics or in theirs (`physics="senshu"`), and `ReliefProfiles` steps it at a set of latitudes and gives a facet of any shape the relief of its normal's latitude at its local time, as TPM2 does. `kalast._rs.tpm.gpu.GpuReliefColumns` is the same on the GPU.
 - An albedo by the Lommel-Seeliger law: `albedo_lommel_seeliger = True` on a `Properties` or a `Ground` makes the albedo the share of the sunlight such a surface sends back, from `albedo` at normal incidence to 3.26 times it at grazing incidence, on the CPU and on the GPU.
 - Kuehrt's correction is weighted by each facet's lit share: in `kalast.tpm.radiance.observed(..., crater=..., lit=...)` and `GpuObserved`, a facet in shadow takes none of it, a facet half lit half of it.
 - `core.Stepper`'s implicit schemes (backward Euler, Crank-Nicolson, BDF2) and the crater columns run on every thread there is, with the same results to the bit: 2.7 times faster on four threads for half a million columns, and faster on one thread too.
-
-## v0.5.16-beta
-
+- The licence texts at the repository's root, MIT and Apache-2.0 at the user's choice, and a citation file (`CITATION.cff`) to cite kalast.
 - The thermal image takes a rough surface and the sunlight the surface reflects in the band. `kalast.tpm.radiance.observed(normals, thermal, sun, det, crater=..., irradiance=..., reflectance=..., lit=...)` gives each facet's radiance as a pixel sees it, for `thermal_image`, `disc_flux` and `sim.request_thermal_image`; `kalast._rs.tpm.gpu.GpuObserved` does the same on the GPU, from a `GpuRadiance` and a stepper's shadows, without a readback. `BandRadiance.solar_irradiance(dau)` is the Sun's irradiance in the band. Kuehrt's correction is applied under 75 degrees of emission and 85 of incidence, where it holds.
 - A body of one material takes the laws a `Ground` takes: `radiative_conductivity` and `heat_capacity_polynomial` on a `Properties`, on the CPU and the GPU, with `prop.stability_maxdt(dz, temperatures=(lowest, highest))`.
 - An albedo that grows with the Sun's angle of incidence, as the Moon's does: `albedo_incidence = (a, b)` on a `Properties` or a `Ground`, for `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8` (`(0.06, 0.25)` for the Moon). `kalast.tpm.core.solar_bc`, `GpuStepper.step_sun` and the new `kalast.tpm.core.insolation(dau, cosi, prop, lit=None)`, the sunlight each facet absorbs, read it. What a facet does not absorb of the sunlight it scatters to the others: `kalast.tpm.core.albedo_at(cosi, prop)` gives each facet's albedo at the Sun's incidence, `kalast.tpm.exchange.absorbed(..., incident_albedo=...)` and `GpuExchange.absorbed` scatter the direct sunlight by it, and the exchange inside the GPU's loop does so by itself, so that the light a body of any shape receives is absorbed or scattered. Light arriving from other facets, and the inside of a crater, keep the albedo at normal incidence.

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use kalast, please cite it as below."
+title: "kalast: binary asteroid thermophysical model and image simulator"
+type: software
+authors:
+  - family-names: Henry
+    given-names: Grégoire
+    affiliation: Royal Observatory of Belgium
+version: 0.5.16
+date-released: 2026-12-04
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/GregoireHENRY/kalast"
+url: "https://kalast.greghy.com"
+abstract: >-
+  kalast is a thermophysical model of binary asteroids and an image simulator, written in Rust with a Python
+  interface. It computes the temperatures of any number of bodies with their shadows and eclipses, the exchange of
+  sunlight and thermal radiation between their facets, and roughness below the facets' size, on the CPU and the
+  GPU, and renders what an instrument records in its band.
+keywords:
+  - thermophysical model
+  - binary asteroids
+  - thermal infrared
+  - image simulation
+  - GPU
