@@ -9,6 +9,10 @@ pushed. While betas of a version go out, its section is headed
 `## v<version>-beta`; it becomes `## v<version>` when the version is
 released, and the gate refuses the tag until it has.
 
+## v0.5.17
+
+- kalast can be cited: each release is archived on Zenodo with a DOI, from `CITATION.cff`, whose licence is now one identifier as Zenodo reads it (the code stays MIT or Apache-2.0 at the user's choice). The code is that of v0.5.16.
+
 ## v0.5.16
 
 - A third model of roughness, the random relief of Senshu et al. (2022) that Shimaki et al. (2020) fitted to Ryugu as their TPM2: `kalast.tpm.roughness.Relief` makes their relief (or takes one from heights), `ReliefColumns` puts it under each facet with a column of layers under each triangle, lit past the relief and heated by it, in kalast's physics or in theirs (`physics="senshu"`), and `ReliefProfiles` steps it at a set of latitudes and gives a facet of any shape the relief of its normal's latitude at its local time, as TPM2 does. `kalast._rs.tpm.gpu.GpuReliefColumns` is the same on the GPU.

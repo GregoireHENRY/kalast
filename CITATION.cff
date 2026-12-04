@@ -6,7 +6,7 @@ authors:
   - family-names: Henry
     given-names: Grégoire
     affiliation: Royal Observatory of Belgium
-version: 0.5.16
+version: 0.5.17
 date-released: 2026-12-04
 license: MIT
 repository-code: "https://github.com/GregoireHENRY/kalast"
