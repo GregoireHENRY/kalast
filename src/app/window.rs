@@ -1459,6 +1459,9 @@ pub struct Window {
     /// Per-pass GPU timings. `None` where the adapter has no timestamp
     /// queries, which is a real possibility rather than an error.
     pub timer: Option<super::gpu_timing::GpuTimer>,
+    /// `config.debug.gpu_timing` as the last `render` had it, for the facets'
+    /// passes, which run after it without the config (`begin_facets`).
+    pub timing: bool,
     /// What the last readback said. One frame behind, by construction.
     pub timings: super::gpu_timing::Timings,
     pub occlusion: super::occlusion::Counts,
@@ -1934,6 +1937,7 @@ impl Window {
             ),
 
             timer,
+            timing: false,
             timings: Default::default(),
             occlusion: Default::default(),
             last_iteration: 0,
@@ -1973,7 +1977,7 @@ impl Window {
                 // Guided, the maps say first where the disc is traced.
                 let guide = self
                     .ray_guided
-                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh))
+                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh, self.timer.as_ref().filter(|_| self.timing)))
                     .flatten();
                 return rt.facet_shadows(
                     &self.device,
@@ -1985,13 +1989,14 @@ impl Window {
                     self.ray_samples,
                     self.ray_probe,
                     guide.as_ref(),
+                    self.timer.as_ref().filter(|_| self.timing),
                 );
             }
         }
         #[cfg(target_arch = "wasm32")]
-        return self.passes.penumbra.facets_later(&self.device, &self.queue, &self.passes.bindings, body, mesh);
+        return self.passes.penumbra.facets_later(&self.device, &self.queue, &self.passes.bindings, body, mesh, self.timer.as_ref().filter(|_| self.timing));
         #[cfg(not(target_arch = "wasm32"))]
-        self.passes.penumbra.facets(&self.device, &self.queue, &self.passes.bindings, mesh)
+        self.passes.penumbra.facets(&self.device, &self.queue, &self.passes.bindings, mesh, self.timer.as_ref().filter(|_| self.timing))
     }
 
     /// Facet index per pixel from the camera's point of view, plus the index
@@ -4064,6 +4069,7 @@ impl Window {
         self.bands_now = bands;
         self.last_drawn = web_time::Instant::now();
         self.drawn_generation = self.render_generation;
+        self.timing = config.debug.gpu_timing;
         if let (true, Some(t)) = (config.debug.gpu_timing, self.timer.as_ref()) {
             // Close the previous frame first: resolve what it wrote, start
             // the readback, and only then reset the slots for this one. See
@@ -4390,11 +4396,11 @@ impl Window {
                 let sun = [light.pos.x as f32, light.pos.y as f32, light.pos.z as f32];
                 let guide = self
                     .ray_guided
-                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh))
+                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh, self.timer.as_ref().filter(|_| self.timing)))
                     .flatten();
-                rt.facet_shadows_into(&self.device, &self.queue, body, mesh, sun, light.sun_radius, self.ray_samples, self.ray_probe, guide.as_ref(), lit, &to);
+                rt.facet_shadows_into(&self.device, &self.queue, body, mesh, sun, light.sun_radius, self.ray_samples, self.ray_probe, guide.as_ref(), lit, &to, self.timer.as_ref().filter(|_| self.timing));
             } else {
-                self.passes.penumbra.facets_into(&self.device, &self.queue, &self.passes.bindings, mesh, lit, &to);
+                self.passes.penumbra.facets_into(&self.device, &self.queue, &self.passes.bindings, mesh, lit, &to, self.timer.as_ref().filter(|_| self.timing));
             }
         }
     }
@@ -4423,7 +4429,7 @@ impl Window {
                 // Guided, the maps say first where the disc is traced.
                 let guide = self
                     .ray_guided
-                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh))
+                    .then(|| self.passes.penumbra.facet_guide(&self.device, &self.queue, &self.passes.bindings, mesh, self.timer.as_ref().filter(|_| self.timing)))
                     .flatten();
                 let light = &self.uniforms.view.uniform.light;
                 let sun = [light.pos.x as f32, light.pos.y as f32, light.pos.z as f32];
@@ -4445,7 +4451,7 @@ impl Window {
             }
             let rt = self.raytrace.as_ref().unwrap();
             let p = pass.as_mut().unwrap();
-            let answer = rt.advance(p, &self.device, &self.queue, BAND_MS);
+            let answer = rt.advance(p, &self.device, &self.queue, BAND_MS, self.timer.as_ref().filter(|_| self.timing));
             self.facet_ms_per_facet = p.ms_per_facet;
             match answer {
                 Some(answer) => {

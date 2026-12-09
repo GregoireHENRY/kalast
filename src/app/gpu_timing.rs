@@ -50,15 +50,22 @@ pub enum Scope {
     Gui,
     /// With the Sun a disc, its prepass and walks (`pass::penumbra`).
     Penumbra,
+    /// Each facet's lit fraction for the thermophysical model, of the bodies
+    /// asked for (`sim.shadows_into`, `sim.facet_shadow`): the maps' facet
+    /// pass or the rays', the rays' guide, and the copies into each stepper,
+    /// summed. Untimed before 9 December 2026, when `shadow` and `penumbra`,
+    /// the image's passes, could be read as theirs.
+    FacetShadow,
 }
 
-pub const SCOPES: [Scope; 6] = [
+pub const SCOPES: [Scope; 7] = [
     Scope::Shadow,
     Scope::Render,
     Scope::Depth,
     Scope::Text,
     Scope::Gui,
     Scope::Penumbra,
+    Scope::FacetShadow,
 ];
 
 impl Scope {
@@ -70,6 +77,7 @@ impl Scope {
             Scope::Text => 3,
             Scope::Gui => 4,
             Scope::Penumbra => 5,
+            Scope::FacetShadow => 6,
         }
     }
 
@@ -82,6 +90,7 @@ impl Scope {
             Scope::Text => "text",
             Scope::Gui => "gui",
             Scope::Penumbra => "penumbra",
+            Scope::FacetShadow => "facet_shadow",
         }
     }
 }
@@ -119,12 +128,14 @@ impl Timings {
 
 /// Two timestamps per pass, from a shared pool.
 ///
-/// A pool rather than a slot per scope because two of them repeat within a
-/// frame: the shadow map is one pass per body, and the text overlay is drawn
-/// up to three times (into the export, into the viewport, onto the
-/// swapchain). Slots are handed out in order and each remembers whose it is,
-/// so repeats sum instead of overwriting each other.
-const N_SLOTS: usize = 16;
+/// A pool rather than a slot per scope because three of them repeat within a
+/// frame: the shadow map is one pass per body, the text overlay is drawn up
+/// to three times (into the export, into the viewport, onto the swapchain),
+/// and the facets take two to four passes a body asked for. Slots are handed
+/// out in order and each remembers whose it is, so repeats sum instead of
+/// overwriting each other. 32, since the facets: two bodies with theirs fill
+/// sixteen.
+const N_SLOTS: usize = 32;
 const N_QUERIES: u32 = N_SLOTS as u32 * 2;
 
 pub struct GpuTimer {

@@ -546,7 +546,7 @@ impl RayTracing {
     /// Carry a `FacetPass` on, never waiting on the GPU: the next range of
     /// about `range_ms` once the last is finished, then the readback, then the
     /// answer -- `Some` on the call that reads it.
-    pub fn advance(&self, pass: &mut FacetPass, device: &wgpu::Device, queue: &wgpu::Queue, range_ms: f64) -> Option<Vec<f32>> {
+    pub fn advance(&self, pass: &mut FacetPass, device: &wgpu::Device, queue: &wgpu::Queue, range_ms: f64, timer: Option<&crate::app::gpu_timing::GpuTimer>) -> Option<Vec<f32>> {
         let _ = device.poll(wgpu::PollType::Poll);
         if pass.in_flight > 0 {
             let Some(at) = *pass.finished.lock().unwrap() else {
@@ -567,7 +567,7 @@ impl RayTracing {
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ray-traced facet shadows, a range"),
-                    timestamp_writes: None,
+                    timestamp_writes: timer.and_then(|t| t.compute_scope(crate::app::gpu_timing::Scope::FacetShadow)),
                 });
                 cpass.set_pipeline(&self.facets_pipeline);
                 cpass.set_bind_group(0, Some(&pass.group), &[]);
@@ -629,8 +629,9 @@ impl RayTracing {
         samples: u32,
         probe: u32,
         guide: Option<&wgpu::Buffer>,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> Vec<f32> {
-        let Some((mut encoder, out)) = self.facet_shadows_encode(device, body, mesh, sun, sun_radius, samples, probe, guide) else {
+        let Some((mut encoder, out)) = self.facet_shadows_encode(device, body, mesh, sun, sun_radius, samples, probe, guide, timer) else {
             return vec![];
         };
         let size = out.size();
@@ -669,12 +670,13 @@ impl RayTracing {
         guide: Option<&wgpu::Buffer>,
         lit: &crate::app::facet_lit::FacetLit,
         targets: &[&wgpu::Buffer],
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) {
         if targets.is_empty() {
             return;
         }
-        if let Some((mut encoder, out)) = self.facet_shadows_encode(device, body, mesh, sun, sun_radius, samples, probe, guide) {
-            lit.encode(device, &mut encoder, &out, crate::app::facet_lit::Raw::Rays, mesh.n_facets(), targets);
+        if let Some((mut encoder, out)) = self.facet_shadows_encode(device, body, mesh, sun, sun_radius, samples, probe, guide, timer) {
+            lit.encode(device, &mut encoder, &out, crate::app::facet_lit::Raw::Rays, mesh.n_facets(), targets, timer);
             queue.submit(Some(encoder.finish()));
         }
     }
@@ -692,6 +694,7 @@ impl RayTracing {
         samples: u32,
         probe: u32,
         guide: Option<&wgpu::Buffer>,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> Option<(wgpu::CommandEncoder, wgpu::Buffer)> {
         let n = mesh.n_facets();
         let mat = self.mats.get(body)?;
@@ -741,7 +744,7 @@ impl RayTracing {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ray-traced facet shadows"),
-                timestamp_writes: None,
+                timestamp_writes: timer.and_then(|t| t.compute_scope(crate::app::gpu_timing::Scope::FacetShadow)),
             });
             pass.set_pipeline(&self.facets_pipeline);
             pass.set_bind_group(0, Some(&group), &[]);

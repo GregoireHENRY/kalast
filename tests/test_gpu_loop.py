@@ -8,6 +8,8 @@ between bodies inside the stepping, nothing read back until a result is asked fo
   ray mode.
 - `GpuStepper.insolate`, `GpuExchange.exchange`, `GpuStepper.step_flux`: two plates facing each other, against the
   exchange computed on the CPU between steps.
+- `sim.gpu_timings()["facet_shadow"]`: the passes that write the lit fractions into the stepper are timed (they were not
+  until 9 December 2026), with the maps and with the rays.
 
 Opens a window in the background.
 """
@@ -43,6 +45,7 @@ app.config.vsync = False
 app.config.width = 256
 app.config.height = 256
 sim = app.simulation
+sim.config.debug.gpu_timing = True
 sim.load_mesh(path=str(MESH), mat=numpy.eye(4))
 sim.camera.pos = numpy.array([0.0, -6.0, 4.0])
 sim.camera.dir = -sim.camera.pos / numpy.linalg.norm(sim.camera.pos)
@@ -85,16 +88,28 @@ def run(method):
         host.set_lit((1.0 - hidden).astype(numpy.float32))
         fed.step_sun(sun.astype(numpy.float32), AU, dt)
         host.step_sun(sun.astype(numpy.float32), AU, dt)
+    timings = sim.gpu_timings()
     sim.shadows_into(0, None)
-    return numpy.max(numpy.abs(fed.download() - host.download())), shaded
+    return numpy.max(numpy.abs(fed.download() - host.download())), shaded, timings
 
 
-diff, shaded = run("maps")
+def timed(timings, what):
+    """The facets' passes in the frame's timings: `{}` on a GPU without timestamp queries."""
+    if not timings:
+        print(f"     (no timestamp queries on this GPU: the {what} facets' timing not checked)")
+        return
+    ms = timings.get("facet_shadow", 0.0)
+    check(f"the {what} facets' passes timed (`facet_shadow`)", ms > 0.0, f"{ms:.3f} ms, the frame's span {timings.get('span', 0.0):.3f}")
+
+
+diff, shaded, timings = run("maps")
 check("the shadow maps written into a stepper on the GPU, against the readback", diff < 1e-3 and shaded > 50, f"{diff:.2e} K at most after 40 frames, up to {shaded} facets shaded")
+timed(timings, "maps'")
 run("rays")
 if sim.rays:
-    diff, shaded = run("rays")
+    diff, shaded, timings = run("rays")
     check("the ray mode's shadows written into a stepper on the GPU, against the readback", diff < 1e-3 and shaded > 50, f"{diff:.2e} K at most, up to {shaded} facets shaded")
+    timed(timings, "rays'")
 else:
     print("     (no ray queries on this GPU: the ray mode not checked)")
 

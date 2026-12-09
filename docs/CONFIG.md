@@ -452,7 +452,7 @@ app.simulation.config.debug.gpu_timing = True
 ...
 t = app.simulation.gpu_timings()
 # {'shadow': 1.51, 'render': 1.74, 'depth': 0.0, 'text': 0.0, 'gui': 0.0,
-#  'penumbra': 0.0, 'span': 1.77, 'frame': 412.0}
+#  'penumbra': 0.0, 'facet_shadow': 0.0, 'span': 1.77, 'frame': 412.0}
 ```
 
 Off by default: the queries themselves are nearly free, but reading them back
@@ -1200,7 +1200,7 @@ is there.
 | `{ms}` | **frame time in milliseconds**, i.e. `1000 / fps` |
 | `{paused}` | `PAUSED` when paused, empty otherwise |
 | `{gpu}` | GPU time for the frame, first timestamp to last |
-| `{gpu_shadow}` `{gpu_render}` `{gpu_depth}` `{gpu_text}` `{gpu_gui}` `{gpu_penumbra}` | one pass each; `penumbra` the Sun's disc's |
+| `{gpu_shadow}` `{gpu_render}` `{gpu_depth}` `{gpu_text}` `{gpu_gui}` `{gpu_penumbra}` `{gpu_facet_shadow}` | one pass each; `penumbra` the Sun's disc's, `facet_shadow` the lit fractions given to the thermal model |
 
 The `{gpu*}` set needs `gpu_timing = True` and reads `0.00` without it. They
 carry two decimals by default rather than one, since a pass often runs in

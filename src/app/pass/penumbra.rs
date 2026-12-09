@@ -311,6 +311,7 @@ impl Pass {
         queue: &wgpu::Queue,
         bindings: &super::Bindings,
         mesh: &gpu::MeshBuffer,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> Option<wgpu::Buffer> {
         let n = mesh.n_facets();
         if n == 0 {
@@ -345,7 +346,7 @@ impl Pass {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("facet shadows, the rays' guide"),
-                timestamp_writes: None,
+                timestamp_writes: timer.and_then(|t| t.compute_scope(crate::app::gpu_timing::Scope::FacetShadow)),
             });
             pass.set_bind_group(0, Some(&bindings.frame), &[]);
             pass.set_bind_group(1, Some(&bindings.shadow), &[]);
@@ -389,11 +390,12 @@ impl Pass {
         queue: &wgpu::Queue,
         bindings: &super::Bindings,
         mesh: &gpu::MeshBuffer,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> Vec<f32> {
         if mesh.n_facets() == 0 {
             return vec![];
         }
-        let (read, mark) = self.facets_submit(device, queue, bindings, mesh);
+        let (read, mark) = self.facets_submit(device, queue, bindings, mesh, timer);
         let slice = read.slice(..);
         mark.map_and_check(device, &slice).unwrap_or_else(|e| panic!("the facets' lit fractions read back: {e}"));
         let data = slice.get_mapped_range().unwrap();
@@ -414,6 +416,7 @@ impl Pass {
         bindings: &super::Bindings,
         body: usize,
         mesh: &gpu::MeshBuffer,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> Vec<f32> {
         let n = mesh.n_facets() as usize;
         if n == 0 {
@@ -430,7 +433,7 @@ impl Pass {
             *read = None;
         }
         if read.is_none() {
-            let (buffer, _mark) = self.facets_submit(device, queue, bindings, mesh);
+            let (buffer, _mark) = self.facets_submit(device, queue, bindings, mesh, timer);
             mapped.store(false, Ordering::Release);
             let done = mapped.clone();
             buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| done.store(r.is_ok(), Ordering::Release));
@@ -451,8 +454,9 @@ impl Pass {
         queue: &wgpu::Queue,
         bindings: &super::Bindings,
         mesh: &gpu::MeshBuffer,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> (wgpu::Buffer, crate::gpu::Mark) {
-        let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh);
+        let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh, timer);
         let size = out.size();
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("facet shadows, disc, read"),
@@ -477,12 +481,13 @@ impl Pass {
         mesh: &gpu::MeshBuffer,
         lit: &crate::app::facet_lit::FacetLit,
         targets: &[&wgpu::Buffer],
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) {
         if mesh.n_facets() == 0 || targets.is_empty() {
             return;
         }
-        let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh);
-        lit.encode(device, &mut encoder, &out, crate::app::facet_lit::Raw::Maps, mesh.n_facets(), targets);
+        let (mut encoder, out) = self.facets_encode(device, queue, bindings, mesh, timer);
+        lit.encode(device, &mut encoder, &out, crate::app::facet_lit::Raw::Maps, mesh.n_facets(), targets, timer);
         queue.submit(Some(encoder.finish()));
     }
 
@@ -495,6 +500,7 @@ impl Pass {
         _queue: &wgpu::Queue,
         bindings: &super::Bindings,
         mesh: &gpu::MeshBuffer,
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
     ) -> (wgpu::CommandEncoder, wgpu::Buffer) {
         let n = mesh.n_facets();
         let (groups_x, groups_y, stride) = crate::gpu::Context::dispatch_2d(n as u64);
@@ -528,7 +534,7 @@ impl Pass {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("facet shadows, disc"),
-                timestamp_writes: None,
+                timestamp_writes: timer.and_then(|t| t.compute_scope(crate::app::gpu_timing::Scope::FacetShadow)),
             });
             pass.set_bind_group(0, Some(&bindings.frame), &[]);
             pass.set_bind_group(1, Some(&bindings.shadow), &[]);

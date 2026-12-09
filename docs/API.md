@@ -1613,7 +1613,7 @@ app.simulation.config.debug.gpu_timing = True
 ...
 t = app.simulation.gpu_timings()
 # {'shadow': 1.51, 'render': 1.74, 'depth': 0.0, 'text': 0.0, 'gui': 0.0,
-#  'penumbra': 0.0, 'span': 1.77, 'frame': 412.0}
+#  'penumbra': 0.0, 'facet_shadow': 0.0, 'span': 1.77, 'frame': 412.0}
 ```
 
 `{}` when the option is off, and `{}` on an adapter without timestamp
@@ -1631,9 +1631,13 @@ Two things to hold on to, both measured rather than assumed:
   were measured on. Quote that, not `sim.state.iteration`.
 
 `penumbra` is the Sun's disc's own pass (`light.sun_as_point = False`), 0
-with a point Sun. The same figures reach a HUD as `{gpu}` (the span) and
-`{gpu_shadow}`, `{gpu_render}`, `{gpu_depth}`, `{gpu_text}`, `{gpu_gui}`,
-`{gpu_penumbra}`. Background in `notes/2026-09-09_gpu_pass_timings/`.
+with a point Sun. `facet_shadow` is what gives each facet its lit fraction for the
+thermal model (`sim.shadows_into`, `sim.facet_shadow`): the facet pass of the
+maps or of the rays, the rays' guide and the copies into each stepper, 0 when
+no body asks. `shadow` and `penumbra` are the image's passes; the maps that
+`shadow` draws serve both. The same figures reach a HUD as `{gpu}` (the span)
+and `{gpu_shadow}`, `{gpu_render}`, `{gpu_depth}`, `{gpu_text}`, `{gpu_gui}`,
+`{gpu_penumbra}`, `{gpu_facet_shadow}`. Background in `notes/2026-09-09_gpu_pass_timings/`.
 
 ## `sim.update()`
 

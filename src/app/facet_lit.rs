@@ -33,7 +33,17 @@ impl FacetLit {
     }
 
     /// Into `encoder`: the lit fractions of `n` facets from `raw`, written into each of `targets`.
-    pub fn encode(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, raw: &wgpu::Buffer, kind: Raw, n: u32, targets: &[&wgpu::Buffer]) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        raw: &wgpu::Buffer,
+        kind: Raw,
+        n: u32,
+        targets: &[&wgpu::Buffer],
+        timer: Option<&crate::app::gpu_timing::GpuTimer>,
+    ) {
         let (gx, gy, stride) = crate::gpu::Context::dispatch_2d(n as u64);
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("facet lit"),
@@ -53,7 +63,7 @@ impl FacetLit {
                     wgpu::BindGroupEntry { binding: 2, resource: target.as_entire_binding() },
                 ],
             });
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("facet lit"), timestamp_writes: None });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("facet lit"), timestamp_writes: timer.and_then(|t| t.compute_scope(crate::app::gpu_timing::Scope::FacetShadow)) });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, Some(&bind), &[]);
             pass.dispatch_workgroups(gx, gy, 1);

@@ -564,9 +564,12 @@ impl Simulation {
     /// Milliseconds each GPU pass took, by name.
     ///
     /// `{"shadow": 0.42, "render": 3.10, "depth": 0.0, "text": 0.05,
-    /// "gui": 0.0, "penumbra": 0.0}`, plus `"span"` -- first timestamp to
-    /// last -- and `"frame"`, the iteration they were measured on.
+    /// "gui": 0.0, "penumbra": 0.0, "facet_shadow": 0.0}`, plus `"span"` -- first
+    /// timestamp to last -- and `"frame"`, the iteration they were measured on.
     /// `"penumbra"` is the Sun's disc's own pass, 0 with a point Sun.
+    /// `"facet_shadow"` gives each facet its lit fraction for the thermal model
+    /// (`shadows_into`, `facet_shadow`), by the maps or the rays; 0 when no
+    /// body asks.
     ///
     /// Empty unless `config.gpu_timing` is on, and empty on an adapter
     /// without timestamp queries. **The numbers lag the current iteration**

@@ -1116,7 +1116,7 @@ pub(crate) fn expand_hud(
             // Two decimals by default, not the one `{ms}` uses: a pass often
             // runs in tenths of a millisecond, and rounding those to 0.1
             // would make half the passes read the same.
-            "gpu" | "gpu_shadow" | "gpu_render" | "gpu_depth" | "gpu_text" | "gpu_gui" | "gpu_penumbra" => {
+            "gpu" | "gpu_shadow" | "gpu_render" | "gpu_depth" | "gpu_text" | "gpu_gui" | "gpu_penumbra" | "gpu_facet_shadow" => {
                 let g = &diag.gpu;
                 let ms = match name.as_str() {
                     // The frame's span, not the sum of the passes: they
