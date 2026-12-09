@@ -12,6 +12,7 @@ released, and the gate refuses the tag until it has.
 ## Unreleased
 
 - kalast has a DOI on Zenodo, 10.5281/zenodo.24840634 for all its versions, each release its own: the README gives the reference and a BibTeX entry to cite it.
+- `core.Stepper`'s explicit scheme runs on every thread for many columns (16,384 or more), as the implicit schemes do, with the same results to the bit: the surface's balance, the conduction and the heat flow at the base, as also `flux_bc`, `solar_bc`, `heat_conduction` with a `Ground` and `bottom_flux`. It ran on one core: a step of a million columns of the Moon's ground takes 35 ms on ten threads where it took 140.
 - `sim.gpu_timings()` and the HUD's `{gpu_facet_shadow}` time the passes that give each facet its lit fraction for the thermal model (`facet_shadow`: the maps' or the rays' facet pass, as `sim.shadows_into` and `sim.facet_shadow` use them). They were not timed, so no figure counted them.
 - A GPU that did not run its work, or said it failed, now gives an error where its results are read back instead of values it never computed: a `RuntimeError` from the GPU classes' `download()`, `surface()` and other results, and in the UI app an error that stops the frame reading back the lit fractions, the facet ids, the thermal image or the view factors. Some GPUs, on macOS especially, can fail or skip work without saying so.
 

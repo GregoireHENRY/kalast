@@ -336,7 +336,7 @@ impl Stepper {
         }
         if self.scheme == Scheme::Explicit {
             match &surface {
-                Surface::Flux(q) => core::flux_bc_with(t.view_mut(), *q, thermal, dz, self.newton)?,
+                Surface::Flux(q) => core::flux_bc_with(t.view_mut(), *q, thermal, dz, self.newton, self.parallel)?,
                 Surface::Temperature(v) => t.row_mut(0).assign(v),
             }
             match thermal {
@@ -352,11 +352,11 @@ impl Stepper {
                     }
                     let measure = self.explicit_steps % EXPLICIT_MEASURE_EVERY == 0;
                     self.explicit_steps = self.explicit_steps.wrapping_add(1);
-                    core::conduction_body_kept(t.view_mut(), prop, dt, dz, &mut self.rest, &mut self.fast, measure)?;
+                    core::conduction_body_kept(t.view_mut(), prop, dt, dz, &mut self.rest, &mut self.fast, measure, self.parallel)?;
                 }
-                Thermal::Ground(_) => core::heat_conduction(t.view_mut(), thermal, dt, dz)?,
+                Thermal::Ground(g) => core::conduction_ground_with(t.view_mut(), g, dt, dz, self.parallel)?,
             }
-            return core::bottom_flux(t, bottom, thermal, dz);
+            return core::bottom_flux_with(t, bottom, thermal, dz, self.parallel);
         }
         // The other schemes: on the temperatures as one slice, a layer
         // after another.
@@ -509,6 +509,13 @@ const SHARE_FACETS: usize = 512;
 /// the end: one share unless `parallel` and there are threads to take
 /// more.
 fn shares(facets: usize, parallel: bool) -> Vec<usize> {
+    shares_of(facets, parallel, SHARE_FACETS)
+}
+
+/// `shares`, each of `least` facets at least: a node of the explicit scheme
+/// costs a few times less than one of an implicit step, so its shares are
+/// larger (`core::EXPLICIT_SHARE_FACETS`).
+pub(super) fn shares_of(facets: usize, parallel: bool, least: usize) -> Vec<usize> {
     #[cfg(not(target_arch = "wasm32"))]
     let threads = if parallel { rayon::current_num_threads() } else { 1 };
     #[cfg(target_arch = "wasm32")]
@@ -516,14 +523,14 @@ fn shares(facets: usize, parallel: bool) -> Vec<usize> {
         let _ = parallel;
         1
     };
-    let count = if threads <= 1 { 1 } else { (facets / SHARE_FACETS).clamp(1, 4 * threads) };
+    let count = if threads <= 1 { 1 } else { (facets / least.max(1)).clamp(1, 4 * threads) };
     (0..=count).map(|k| k * facets / count).collect()
 }
 
 /// Each share's piece of every layer of `v`, laid out as `core::columns`
 /// lays the temperatures: share `k` holds the facets `bounds[k]..bounds[k
 /// + 1]`.
-fn pieces<'a>(v: &'a mut [Float], facets: usize, bounds: &[usize]) -> Vec<Vec<&'a mut [Float]>> {
+pub(super) fn pieces<'a>(v: &'a mut [Float], facets: usize, bounds: &[usize]) -> Vec<Vec<&'a mut [Float]>> {
     let count = bounds.len() - 1;
     let mut out: Vec<Vec<&'a mut [Float]>> = (0..count).map(|_| Vec::with_capacity(v.len() / facets.max(1))).collect();
     for row in v.chunks_mut(facets) {
@@ -538,7 +545,7 @@ fn pieces<'a>(v: &'a mut [Float], facets: usize, bounds: &[usize]) -> Vec<Vec<&'
 }
 
 /// `job` on each item, on the threads where there are several shares.
-fn on_threads<T: Send, R: Send>(items: &mut [T], job: impl Fn(&mut T) -> R + Sync + Send) -> Vec<R> {
+pub(super) fn on_threads<T: Send, R: Send>(items: &mut [T], job: impl Fn(&mut T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(not(target_arch = "wasm32"))]
     if items.len() > 1 {
         use rayon::prelude::*;
@@ -1486,6 +1493,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The explicit scheme stepped on threads, a share of the facets each (the surface's balance, a material's
+    /// columns, a ground's layers one at a time, the base's heat flow), against the same steps on one thread: the
+    /// same temperatures, to the bit, over steps enough for the remainders' measures to come round twice, for one
+    /// material, a ground whose every column, layer and law differs, and a ground of one value a layer as the
+    /// Moon's; and a step past a ground's stability stopped at the same layer, with the same layers stepped.
+    #[test]
+    fn explicit_steps_on_threads_are_one_threads_to_the_bit() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (layers, facets) = (12, 2 * core::EXPLICIT_SHARE_FACETS + 777);
+        assert!(pool.install(|| shares_of(facets, true, core::EXPLICIT_SHARE_FACETS).len() > 2));
+        let prop = material(250.0);
+        let dz = 0.004;
+        let varied = |prop: &Properties| {
+            let mut ground = Ground::new(prop, layers, facets).unwrap();
+            ground.laws = Laws::MOON;
+            for f in 0..facets {
+                ground.albedo[f] = 0.05 + 0.1 * ((f * 7) % 11) as Float / 11.0;
+                ground.emissivity[f] = 0.85 + 0.1 * ((f * 3) % 5) as Float / 5.0;
+                for i in 0..layers {
+                    let x = ((f * 13 + i * 5) % 17) as Float / 17.0;
+                    ground.conductivity[[i, f]] = 0.002 + 0.01 * x;
+                    ground.density[[i, f]] = 1100.0 + 600.0 * x;
+                    ground.heat_capacity[[i, f]] = 500.0 + 300.0 * (1.0 - x);
+                }
+            }
+            ground
+        };
+        let by_layer = |prop: &Properties| {
+            let mut ground = Ground::new(prop, layers, facets).unwrap();
+            ground.laws = Laws::MOON;
+            ground.albedo = Array1::from_elem(1, 0.12);
+            ground.emissivity = Array1::from_elem(1, 0.95);
+            ground.conductivity = Array2::from_shape_fn((layers, 1), |(i, _)| 0.0074 - 0.0005 * i as Float);
+            ground.density = Array2::from_shape_fn((layers, 1), |(i, _)| 1100.0 + 60.0 * i as Float);
+            ground.heat_capacity = Array2::from_elem((1, 1), 600.0);
+            ground
+        };
+        let start = || {
+            let mut t = columns(layers, facets, 200.0);
+            for f in 0..facets {
+                for i in 0..layers {
+                    t[[i, f]] = 150.0 + 180.0 * (((f * 31 + i * 7) % 97) as Float / 97.0);
+                }
+            }
+            t
+        };
+        let flux = |k: usize| -> Array1<Float> {
+            (0..facets).map(|f| 500.0 * ((((f * 17 + k * 5) % 23) as Float / 23.0) + 0.2 * (k as Float * 0.3).sin()).max(0.0)).collect()
+        };
+        for case in ["material", "varied", "by layer"] {
+            let run = |parallel: bool| {
+                let ground = match case {
+                    "varied" => Some(varied(&prop)),
+                    "by layer" => Some(by_layer(&prop)),
+                    _ => None,
+                };
+                let dt = match &ground {
+                    Some(g) => 0.9 * g.stability_maxdt_between(dz, 0.5, 80.0, 450.0).unwrap(),
+                    None => stability_maxdt(prop.diffusivity, dz * dz, 0.45),
+                };
+                let mut t = start();
+                let mut stepper = Stepper::new(Scheme::Explicit);
+                stepper.parallel = parallel;
+                for k in 0..140 {
+                    let q = flux(k);
+                    match &ground {
+                        Some(g) => stepper.step(t.view_mut(), Surface::Flux(q.view()), g.view(), dt, dz, 0.02).unwrap(),
+                        None => stepper.step(t.view_mut(), Surface::Flux(q.view()), &prop, dt, dz, 0.02).unwrap(),
+                    }
+                }
+                t
+            };
+            let (one, many) = pool.install(|| (run(false), run(true)));
+            let differ = one.iter().zip(many.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differ, 0, "{case}: {differ} values differ");
+            assert!(one.iter().all(|v| v.is_finite()), "{case}: a temperature is not finite");
+        }
+        // Past the stability at one facet of the second share, deep down: the same error, the same layers stepped.
+        let unstable = |parallel: bool| {
+            let mut ground = varied(&prop);
+            let dt = 0.9 * ground.stability_maxdt_between(dz, 0.5, 80.0, 450.0).unwrap();
+            for i in 6..=8 {
+                ground.conductivity[[i, facets - 5]] *= 50.0;
+            }
+            let mut t = start();
+            let mut stepper = Stepper::new(Scheme::Explicit);
+            stepper.parallel = parallel;
+            let q = flux(0);
+            let error = stepper.step(t.view_mut(), Surface::Flux(q.view()), ground.view(), dt, dz, 0.0).unwrap_err().to_string();
+            (t, error)
+        };
+        let ((one, e_one), (many, e_many)) = pool.install(|| (unstable(false), unstable(true)));
+        assert!(e_one.contains("unstable at layer"), "{e_one}");
+        assert_eq!(e_one, e_many);
+        let differ = one.iter().zip(many.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differ, 0, "after the error: {differ} values differ ({e_one})");
+        assert!(start().row(layers - 2).iter().zip(one.row(layers - 2).iter()).all(|(a, b)| a == b), "a layer under the unstable one was stepped");
     }
 
     /// An error on one share leaves every column as it was, the others' included.

@@ -699,8 +699,34 @@ const CARRY_UNDER: Float = 128.0 * Float::EPSILON;
 const MEASURE_EVERY: u32 = 64;
 
 /// `step_layer` for one choice of carrying and measuring.
-type LayerStep =
-    fn(&mut [Float], &[Float], &mut [Float], &mut [Float], (&[Float], &[Float], &[Float], &[Float]), &mut [Float], Float) -> (Float, Float, Float, Float);
+type LayerStep = fn(
+    &mut [Float],
+    &[Float],
+    &mut [Float],
+    &mut [Float],
+    (&[Float], &[Float], &[Float], &[Float]),
+    &mut [Float],
+    Float,
+) -> (Float, Float, Float, Float, Float);
+
+/// Facets a share of the explicit scheme holds at least, when its columns are stepped on threads: a node of it
+/// costs a few times less than one of an implicit step, and a `Ground`'s shares meet at every layer.
+pub(super) const EXPLICIT_SHARE_FACETS: usize = 8192;
+
+/// `v` cut into the shares `bounds` gives, in order; an empty `v` (an array a case does not use) into empty pieces.
+fn cut<'a>(mut v: &'a mut [Float], bounds: &[usize]) -> Vec<&'a mut [Float]> {
+    let count = bounds.len().saturating_sub(1);
+    if v.is_empty() {
+        return (0..count).map(|_| <&mut [Float]>::default()).collect();
+    }
+    let mut out = Vec::with_capacity(count);
+    for w in bounds.windows(2) {
+        let (here, after) = std::mem::take(&mut v).split_at_mut(w[1] - w[0]);
+        out.push(here);
+        v = after;
+    }
+    out
+}
 
 impl Ground {
     /// Every facet and layer as `prop` has them, in full arrays to be changed
@@ -1032,7 +1058,7 @@ pub fn solar_bc<'a>(
 ) -> Result<()> {
     let thermal = thermal.into();
     let laws = thermal.laws();
-    surface_balance(t, thermal, dz, cosi.len(), "cosines of incidence", Newton::default(), |i, albedo| {
+    surface_balance(t, thermal, dz, cosi.len(), "cosines of incidence", Newton::default(), true, |i, albedo| {
         radiation_sun(dau, cosi[i], laws.albedo_at(albedo, cosi[i]))
     })
 }
@@ -1130,13 +1156,20 @@ pub fn flux_bc<'a>(
     thermal: impl Into<Thermal<'a>>,
     dz: Float,
 ) -> Result<()> {
-    flux_bc_with(t, flux, thermal.into(), dz, Newton::default())
+    flux_bc_with(t, flux, thermal.into(), dz, Newton::default(), true)
 }
 
 /// `flux_bc` with Newton's method taken as far as `newton` says.
-pub(super) fn flux_bc_with(t: ArrayViewMut2<'_, Float>, flux: ArrayView1<'_, Float>, thermal: Thermal<'_>, dz: Float, newton: Newton) -> Result<()> {
+pub(super) fn flux_bc_with(
+    t: ArrayViewMut2<'_, Float>,
+    flux: ArrayView1<'_, Float>,
+    thermal: Thermal<'_>,
+    dz: Float,
+    newton: Newton,
+    parallel: bool,
+) -> Result<()> {
     check_flux(flux)?;
-    surface_balance(t, thermal, dz, flux.len(), "absorbed fluxes", newton, |i, _| flux[i])
+    surface_balance(t, thermal, dz, flux.len(), "absorbed fluxes", newton, parallel, |i, _| flux[i])
 }
 
 /// A flux that a surface can absorb: finite and not negative.
@@ -1150,6 +1183,7 @@ pub(super) fn check_flux(flux: ArrayView1<'_, Float>) -> Result<()> {
 /// What `solar_bc` and `flux_bc` share: the balance of every facet, with
 /// `absorbed(facet, albedo)` the flux it absorbs (W/m2), `given` of them of
 /// the kind `what` names in an error.
+#[allow(clippy::too_many_arguments)]
 fn surface_balance(
     mut t: ArrayViewMut2<'_, Float>,
     thermal: Thermal<'_>,
@@ -1157,7 +1191,8 @@ fn surface_balance(
     given: usize,
     what: &str,
     newton: Newton,
-    absorbed: impl Fn(usize, Float) -> Float,
+    parallel: bool,
+    absorbed: impl Fn(usize, Float) -> Float + Sync,
 ) -> Result<()> {
     let (layers, facets) = t.dim();
     if layers < 3 {
@@ -1167,6 +1202,12 @@ fn surface_balance(
         bail!("{given} {what} for {facets} facets");
     }
     let twodz = 2.0 * dz;
+    // Many facets: in shares, on threads.
+    let bounds = super::stepper::shares_of(facets, parallel, EXPLICIT_SHARE_FACETS);
+    if bounds.len() > 2 && t.is_standard_layout() {
+        let flat = t.as_slice_mut().expect("in order");
+        return surface_on_shares(flat, layers, facets, thermal, twodz, newton, &absorbed, &bounds);
+    }
     let (mut surface, below) = t.multi_slice_mut((s![0, ..], s![1..3, ..]));
     let mut failed = None;
     // The balance as it always was, to the bit, unless Newton's method is
@@ -1225,6 +1266,90 @@ fn surface_balance(
     }
 }
 
+/// `surface_balance` with the facets in shares that threads solve side by side: each facet's balance as the loop
+/// there solves it, to the bit, and the same facet named where one does not converge, the first; with a `Ground`,
+/// as there, the facets after it left as they were.
+#[allow(clippy::too_many_arguments)]
+fn surface_on_shares(
+    flat: &mut [Float],
+    layers: usize,
+    facets: usize,
+    thermal: Thermal<'_>,
+    twodz: Float,
+    newton: Newton,
+    absorbed: &(impl Fn(usize, Float) -> Float + Sync),
+    bounds: &[usize],
+) -> Result<()> {
+    let plain = newton == Newton::default();
+    let solve = move |t0: Float, f: Float, se: Float, k: Float, t1: Float, t2: Float, laws: &Laws| {
+        if plain && laws.radiative == 0.0 {
+            newton_method(t0, f, se, k, t1, t2, twodz)
+        } else {
+            newton_balance(t0, f, se, k / twodz, laws, -3.0, 4.0 * t1 - t2, newton)
+        }
+    };
+    let (surface, below) = flat.split_at_mut(facets);
+    let (row1, row2) = (&below[..facets], &below[facets..2 * facets]);
+    let failed = match thermal {
+        Thermal::Body(prop) => {
+            let none = Laws::default();
+            let se = crate::util::STEFAN_BOLTZMANN * prop.emissivity;
+            let (albedo, k) = (prop.albedo, prop.conductivity);
+            let mut jobs: Vec<(usize, &mut [Float])> = bounds.iter().copied().zip(cut(&mut *surface, bounds)).collect();
+            let found = super::stepper::on_threads(&mut jobs, |(f0, s)| {
+                let mut failed = None;
+                for (j, t0) in s.iter_mut().enumerate() {
+                    let i = *f0 + j;
+                    match solve(*t0, absorbed(i, albedo), se, k, row1[i], row2[i], &none) {
+                        Ok(t) => *t0 = t,
+                        Err(_) => {
+                            failed.get_or_insert((i, *t0, row1[i]));
+                        }
+                    }
+                }
+                failed
+            });
+            found.into_iter().flatten().min_by_key(|f| f.0)
+        }
+        Thermal::Ground(g) => {
+            g.check(layers, facets)?;
+            let albedo = g.albedo.broadcast(facets).expect("checked");
+            let emissivity = g.emissivity.broadcast(facets).expect("checked");
+            let k_layer = GroundView::layer(&g.conductivity, 0);
+            let k = k_layer.broadcast(facets).expect("checked");
+            let laws = g.laws;
+            let before = surface.to_vec();
+            let found = {
+                let mut jobs: Vec<(usize, &mut [Float])> = bounds.iter().copied().zip(cut(&mut *surface, bounds)).collect();
+                super::stepper::on_threads(&mut jobs, |(f0, s)| {
+                    for (j, t0) in s.iter_mut().enumerate() {
+                        let i = *f0 + j;
+                        let se = crate::util::STEFAN_BOLTZMANN * emissivity[i];
+                        match solve(*t0, absorbed(i, albedo[i]), se, k[i], row1[i], row2[i], &laws) {
+                            Ok(t) => *t0 = t,
+                            Err(_) => return Some((i, *t0, row1[i])),
+                        }
+                    }
+                    None
+                })
+            };
+            let first = found.into_iter().flatten().min_by_key(|f| f.0);
+            // The loop there stops at it: the facets after it as they were.
+            if let Some((i, _, _)) = first {
+                surface[i + 1..].copy_from_slice(&before[i + 1..]);
+            }
+            first
+        }
+    };
+    match failed {
+        Some((i, t0, t1)) => bail!(
+            "the surface balance of facet {i} did not converge (T0 = {t0} K, T1 = {t1} K): \
+             the temperatures under it have run away, a time step past stability_maxdt?"
+        ),
+        None => Ok(()),
+    }
+}
+
 /// The adiabatic bottom, every facet at once: no heat through the base of a
 /// column, its last layer at the temperature of the one above --
 /// `T[-1] = T[-2]`, the first-order form of `dT/dz = 0` there.
@@ -1250,7 +1375,12 @@ pub fn bottom_adiabatic(mut t: ArrayViewMut2<'_, Float>) {
 ///
 /// For a body with a heat flow of its own: the Moon's is 0.018 W/m2 (Hayne
 /// et al. 2017). Asteroids have none to speak of.
-pub fn bottom_flux<'a>(mut t: ArrayViewMut2<'_, Float>, q: Float, thermal: impl Into<Thermal<'a>>, dz: Float) -> Result<()> {
+pub fn bottom_flux<'a>(t: ArrayViewMut2<'_, Float>, q: Float, thermal: impl Into<Thermal<'a>>, dz: Float) -> Result<()> {
+    bottom_flux_with(t, q, thermal.into(), dz, true)
+}
+
+/// `bottom_flux`, a `Ground`'s rises found in shares of the facets on threads where `parallel` and they are many.
+pub(super) fn bottom_flux_with(mut t: ArrayViewMut2<'_, Float>, q: Float, thermal: Thermal<'_>, dz: Float, parallel: bool) -> Result<()> {
     if !q.is_finite() {
         bail!("the heat flow at the bottom is {q} W/m2: it must be finite");
     }
@@ -1258,7 +1388,6 @@ pub fn bottom_flux<'a>(mut t: ArrayViewMut2<'_, Float>, q: Float, thermal: impl 
     if layers < 2 {
         return Ok(());
     }
-    let thermal = thermal.into();
     if let Thermal::Ground(g) = &thermal {
         g.check(layers, facets)?;
     }
@@ -1277,17 +1406,35 @@ pub fn bottom_flux<'a>(mut t: ArrayViewMut2<'_, Float>, q: Float, thermal: impl 
                 let (k_above, k_last) =
                     (GroundView::layer(&g.conductivity, layers - 2), GroundView::layer(&g.conductivity, layers - 1));
                 let at = |r: &ArrayView1<'_, Float>, f: usize| if r.len() == 1 { r[0] } else { r[f] };
-                for (f, rise) in rise.iter_mut().enumerate() {
-                    let k = if g.laws.radiative != 0.0 {
-                        let (above, last) = (g.laws.conductivity(t[[layers - 2, f]]), g.laws.conductivity(t[[layers - 1, f]]));
-                        harmonic(at(&k_above, f) * above, at(&k_last, f) * last)
-                    } else {
-                        harmonic(at(&k_above, f), at(&k_last, f))
-                    };
-                    if !(k > 0.0) {
-                        bail!("a heat flow at the bottom needs a ground that conducts: facet {f}'s last layers do not");
+                let laws = g.laws;
+                let (t_above, t_last) = (t.row(layers - 2), t.row(layers - 1));
+                // The rises of the facets from `f0`, as many as `out` holds; the first facet whose last layers do
+                // not conduct, if one does not.
+                let rises = |f0: usize, out: &mut [Float]| -> Option<usize> {
+                    for (j, rise) in out.iter_mut().enumerate() {
+                        let f = f0 + j;
+                        let k = if laws.radiative != 0.0 {
+                            let (above, last) = (laws.conductivity(t_above[f]), laws.conductivity(t_last[f]));
+                            harmonic(at(&k_above, f) * above, at(&k_last, f) * last)
+                        } else {
+                            harmonic(at(&k_above, f), at(&k_last, f))
+                        };
+                        if !(k > 0.0) {
+                            return Some(f);
+                        }
+                        *rise = q * dz / k;
                     }
-                    *rise = q * dz / k;
+                    None
+                };
+                let bounds = super::stepper::shares_of(facets, parallel, EXPLICIT_SHARE_FACETS);
+                let bad = if bounds.len() > 2 {
+                    let mut jobs: Vec<(usize, &mut [Float])> = bounds.iter().copied().zip(cut(&mut rise[..], &bounds)).collect();
+                    super::stepper::on_threads(&mut jobs, |(f0, out)| rises(*f0, out)).into_iter().flatten().min()
+                } else {
+                    rises(0, &mut rise[..])
+                };
+                if let Some(f) = bad {
+                    bail!("a heat flow at the bottom needs a ground that conducts: facet {f}'s last layers do not");
                 }
             }
         }
@@ -1351,7 +1498,7 @@ pub fn heat_conduction<'a>(
 ) -> Result<()> {
     match thermal.into() {
         Thermal::Body(prop) => conduction_body(t, prop, dt, dz),
-        Thermal::Ground(g) => conduction_ground(t, g, dt, dz),
+        Thermal::Ground(g) => conduction_ground_with(t, g, dt, dz, true),
     }
 }
 
@@ -1410,6 +1557,7 @@ pub(super) fn conduction_body_kept(
     rest: &mut [Float],
     fast: &mut [Float],
     measure: bool,
+    parallel: bool,
 ) -> Result<()> {
     let (layers, facets) = t.dim();
     if rest.len() != layers * facets || fast.len() != layers || t.as_slice_mut().is_none() {
@@ -1435,6 +1583,12 @@ pub(super) fn conduction_body_kept(
         return Ok(());
     }
     let flat = t.as_slice_mut().expect("checked above");
+    // Many columns: in shares, on threads.
+    let bounds = super::stepper::shares_of(facets, parallel, EXPLICIT_SHARE_FACETS);
+    if bounds.len() > 2 {
+        body_on_shares(flat, rest, fast, layers, facets, r, measure, &bounds);
+        return Ok(());
+    }
     // Each layer is stepped from the old values only: the one above as it
     // was before it was stepped itself.
     let mut above: Vec<Float> = flat[..facets].to_vec();
@@ -1450,18 +1604,50 @@ pub(super) fn conduction_body_kept(
             (false, false) => body_layer::<false, false>(layer, below, &mut above, rest, r),
         };
         if measure {
-            fast[i] = measured;
+            fast[i] = measured.0 / measured.1.max(Float::MIN_POSITIVE);
         }
     }
     Ok(())
 }
 
+/// `conduction_body_kept`'s layers with the columns in shares that threads step side by side, each share all its
+/// layers: each node as the loop there steps it, to the bit, the layers that carry decided from the same measures,
+/// and each layer's measure from the shares' largest step and coldest temperature.
+#[allow(clippy::too_many_arguments)]
+fn body_on_shares(flat: &mut [Float], rest: &mut [Float], fast: &mut [Float], layers: usize, facets: usize, r: Float, measure: bool, bounds: &[usize]) {
+    let carry: Vec<bool> = (0..layers).map(|i| 2.0 * r < CARRY_BELOW || fast[i] < CARRY_UNDER).collect();
+    let mut jobs: Vec<(Vec<&mut [Float]>, Vec<&mut [Float]>)> =
+        super::stepper::pieces(flat, facets, bounds).into_iter().zip(super::stepper::pieces(rest, facets, bounds)).collect();
+    let measured = super::stepper::on_threads(&mut jobs, |(t, rest)| {
+        let mut above: Vec<Float> = t[0].to_vec();
+        let mut out = vec![(0.0 as Float, Float::INFINITY); layers];
+        for i in 1..layers - 1 {
+            let (head, tail) = t.split_at_mut(i + 1);
+            let (layer, below) = (&mut *head[i], &*tail[0]);
+            let rest = &mut *rest[i];
+            out[i] = match (carry[i], measure) {
+                (true, true) => body_layer::<true, true>(layer, below, &mut above, rest, r),
+                (true, false) => body_layer::<true, false>(layer, below, &mut above, rest, r),
+                (false, true) => body_layer::<false, true>(layer, below, &mut above, rest, r),
+                (false, false) => body_layer::<false, false>(layer, below, &mut above, rest, r),
+            };
+        }
+        out
+    });
+    if measure {
+        for i in 1..layers - 1 {
+            let (big, cold) = measured.iter().fold((0.0 as Float, Float::INFINITY), |(b, c), m| (b.max(m[i].0), c.min(m[i].1)));
+            fast[i] = big / cold.max(Float::MIN_POSITIVE);
+        }
+    }
+}
+
 /// One layer of one material stepped, `conduction_body`'s own expression:
 /// with, where `CARRY`, what the steps before could not add put back and
 /// what this one cannot kept in `rest`. Gives, where `MEASURE`, the layer's
-/// largest step over its coldest temperature.
+/// largest step and its coldest temperature, whose ratio is the layer's measure.
 #[inline(always)]
-fn body_layer<const CARRY: bool, const MEASURE: bool>(layer: &mut [Float], below: &[Float], above: &mut [Float], rest: &mut [Float], r: Float) -> Float {
+fn body_layer<const CARRY: bool, const MEASURE: bool>(layer: &mut [Float], below: &[Float], above: &mut [Float], rest: &mut [Float], r: Float) -> (Float, Float) {
     let n = layer.len();
     let (below, above, rest) = (&below[..n], &mut above[..n], &mut rest[..n]);
     let (mut big, mut cold) = (0.0 as Float, Float::INFINITY);
@@ -1482,7 +1668,7 @@ fn body_layer<const CARRY: bool, const MEASURE: bool>(layer: &mut [Float], below
         };
         above[f] = old;
     }
-    big / cold.max(Float::MIN_POSITIVE)
+    (big, cold)
 }
 
 /// `heat_conduction` with a `Ground`: the conservative stencil, a layer at a
@@ -1498,7 +1684,7 @@ fn body_layer<const CARRY: bool, const MEASURE: bool>(layer: &mut [Float], below
 /// layer: a step past it stops there, with the layers down to it stepped.
 /// The layers whose steps are small carry their remainder (`Remainder`),
 /// through the same loop with it in (`step_layer`).
-fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Float, dz: Float) -> Result<()> {
+pub(super) fn conduction_ground_with(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Float, dz: Float, parallel: bool) -> Result<()> {
     let (layers, facets) = t.dim();
     g.check(layers, facets)?;
     if layers < 3 {
@@ -1518,6 +1704,12 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
     let dtdz2 = dt / (dz * dz);
     // A few ulps over the limit are the rounding of a `dt` taken at it.
     let limit = 1.0 + 16.0 * Float::EPSILON;
+    // Many facets: each layer in shares, on threads.
+    let bounds = super::stepper::shares_of(facets, parallel, EXPLICIT_SHARE_FACETS);
+    if bounds.len() > 2 && t.is_standard_layout() {
+        let flat = t.as_slice_mut().expect("in order");
+        return ground_on_shares(flat, layers, facets, &g, carried, measure, dtdz2, limit, &bounds);
+    }
     let zeros = || vec![0.0 as Float; facets];
     // Buffers for broadcast rows only; a full row is read in place.
     let (mut b_here, mut b_next, mut b_rho, mut b_c) = (RowBuf::new(facets), RowBuf::new(facets), RowBuf::new(facets), RowBuf::new(facets));
@@ -1590,7 +1782,8 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
                     (false, true) => step_layer::<false, true>,
                     (false, false) => step_layer::<false, false>,
                 };
-                step(&mut layer[..facets], below, &mut above, &mut k_up, (k_here, k_next, rho, c), rest, dtdz2)
+                let (worst, least, lowest, big, cold) = step(&mut layer[..facets], below, &mut above, &mut k_up, (k_here, k_next, rho, c), rest, dtdz2);
+                (worst, least, lowest, big / cold.max(Float::MIN_POSITIVE))
             }
             // A view with gaps between its values: the same, value by value,
             // the remainder always carried.
@@ -1619,12 +1812,244 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
             carried.fast[i] = fast;
         }
         if worst > limit || lowest < 0.0 {
-            bail!(
-                "unstable at layer {i}: D dt / dz^2 reaches {} of the 1/2 its layers allow \
-                 (ground.stability_maxdt gives the largest dt{}); the layers down to it are stepped",
-                worst / 2.0,
-                if laws.is_constant() { "" } else { ", stability_maxdt_between with the ground's laws" }
-            );
+            return Err(ground_unstable(i, worst, &laws));
+        }
+    }
+    Ok(())
+}
+
+/// The error of a `Ground`'s explicit step past its stability, at layer `i`.
+fn ground_unstable(i: usize, worst: Float, laws: &Laws) -> anyhow::Error {
+    anyhow::anyhow!(
+        "unstable at layer {i}: D dt / dz^2 reaches {} of the 1/2 its layers allow \
+         (ground.stability_maxdt gives the largest dt{}); the layers down to it are stepped",
+        worst / 2.0,
+        if laws.is_constant() { "" } else { ", stability_maxdt_between with the ground's laws" }
+    )
+}
+
+/// A per-node array's layer for the shares of `ground_on_shares`: the array's own row where it is contiguous and
+/// full; else the `RowBuf`, which each share fills, its piece, where the value it holds changed, as `row_of`.
+#[derive(Clone, Copy)]
+enum RowSource<'s> {
+    Own(&'s [Float]),
+    Fill(Float),
+    Held,
+}
+
+impl<'s> RowSource<'s> {
+    fn of(a: &'s ArrayView2<'_, Float>, i: usize, facets: usize, buf: &mut RowBuf) -> Self {
+        let r = GroundView::layer(a, i);
+        if r.len() == facets {
+            if let Some(values) = r.to_slice() {
+                return RowSource::Own(values);
+            }
+            buf.values.iter_mut().zip(r.iter()).for_each(|(o, &v)| *o = v);
+            buf.holds = None;
+            RowSource::Held
+        } else if buf.holds != Some(r[0]) {
+            buf.holds = Some(r[0]);
+            RowSource::Fill(r[0])
+        } else {
+            RowSource::Held
+        }
+    }
+
+    /// A share's piece of the layer, from facet `f0`, as long as `buf`, its piece of the `RowBuf`.
+    fn piece<'p>(self, buf: &'p mut [Float], f0: usize) -> &'p [Float]
+    where
+        's: 'p,
+    {
+        match self {
+            RowSource::Own(row) => &row[f0..f0 + buf.len()],
+            RowSource::Fill(v) => {
+                buf.fill(v);
+                buf
+            }
+            RowSource::Held => buf,
+        }
+    }
+}
+
+/// A share of a layer's facets for `ground_on_shares`, from facet `f0`: its pieces of every array the layer's step
+/// reads or writes.
+struct GroundShare<'a> {
+    f0: usize,
+    layer: &'a mut [Float],
+    below: &'a [Float],
+    above: &'a mut [Float],
+    k_up: &'a mut [Float],
+    rest: &'a mut [Float],
+    phi_here: &'a [Float],
+    phi_next: &'a mut [Float],
+    lk_here: &'a mut [Float],
+    lk_next: &'a mut [Float],
+    lc: &'a mut [Float],
+    bufs: [&'a mut [Float]; 4],
+}
+
+/// `conduction_ground_with` with each layer's facets in shares that threads step side by side, the shares meeting
+/// at every layer: each node as the loop there steps it, to the bit -- the same rows, laws and remainders -- and
+/// after each layer the same checks on the shares' largest and smallest values, so that a step past the stability
+/// stops at the same layer with the same layers stepped.
+#[allow(clippy::too_many_arguments)]
+fn ground_on_shares(
+    t: &mut [Float],
+    layers: usize,
+    facets: usize,
+    g: &GroundView<'_>,
+    carried: &mut Carried,
+    measure: bool,
+    dtdz2: Float,
+    limit: Float,
+    bounds: &[usize],
+) -> Result<()> {
+    use super::stepper::on_threads;
+    let laws = g.laws;
+    let (radiative, capacity) = (laws.radiative != 0.0, laws.heat_capacity.is_some());
+    let zeros = || vec![0.0 as Float; facets];
+    let mut bufs = [RowBuf::new(facets), RowBuf::new(facets), RowBuf::new(facets), RowBuf::new(facets)];
+    let mut above: Vec<Float> = t[..facets].to_vec();
+    let mut k_up = zeros();
+    let (mut phi_here, mut phi_next) = if radiative { (zeros(), zeros()) } else { (Vec::new(), Vec::new()) };
+    let (mut lk_here, mut lk_next) = if radiative { (zeros(), zeros()) } else { (Vec::new(), Vec::new()) };
+    let mut lc = if capacity { zeros() } else { Vec::new() };
+    // The boundary above layer 1, `k_{1/2}`, as the loop there makes it.
+    {
+        let k0 = RowSource::of(&g.conductivity, 0, facets, &mut bufs[0]);
+        let k1 = RowSource::of(&g.conductivity, 1, facets, &mut bufs[1]);
+        let (t0, t1) = (&t[..facets], &t[facets..2 * facets]);
+        let [b0, b1, _, _] = &mut bufs;
+        let mut jobs: Vec<_> = bounds
+            .iter()
+            .copied()
+            .zip(cut(&mut k_up, bounds))
+            .zip(cut(&mut phi_here, bounds))
+            .zip(cut(&mut phi_next, bounds))
+            .zip(cut(&mut b0.values, bounds))
+            .zip(cut(&mut b1.values, bounds))
+            .map(|(((((f0, k_up), ph), pn), c0), c1)| (f0, k_up, ph, pn, c0, c1))
+            .collect();
+        on_threads(&mut jobs, |(f0, k_up, ph, pn, c0, c1)| {
+            let n = k_up.len();
+            let (a, b) = (k0.piece(std::mem::take(c0), *f0), k1.piece(std::mem::take(c1), *f0));
+            if radiative {
+                for (o, &v) in ph.iter_mut().zip(&t0[*f0..*f0 + n]) {
+                    *o = laws.conductivity(v);
+                }
+                for (o, &v) in pn.iter_mut().zip(&t1[*f0..*f0 + n]) {
+                    *o = laws.conductivity(v);
+                }
+                for f in 0..n {
+                    k_up[f] = harmonic(a[f] * ph[f], b[f] * pn[f]);
+                }
+            } else {
+                for ((o, &x), &y) in k_up.iter_mut().zip(a).zip(b) {
+                    *o = harmonic(x, y);
+                }
+            }
+        });
+    }
+    for i in 1..layers - 1 {
+        let src = [
+            RowSource::of(&g.conductivity, i, facets, &mut bufs[0]),
+            RowSource::of(&g.conductivity, i + 1, facets, &mut bufs[1]),
+            RowSource::of(&g.density, i, facets, &mut bufs[2]),
+            RowSource::of(&g.heat_capacity, i, facets, &mut bufs[3]),
+        ];
+        if radiative {
+            std::mem::swap(&mut phi_here, &mut phi_next);
+        }
+        let carry = carried.least[i] < CARRY_BELOW || carried.fast[i] < CARRY_UNDER;
+        let step: LayerStep = match (carry, measure) {
+            (true, true) => step_layer::<true, true>,
+            (true, false) => step_layer::<true, false>,
+            (false, true) => step_layer::<false, true>,
+            (false, false) => step_layer::<false, false>,
+        };
+        let (head, tail) = t.split_at_mut((i + 1) * facets);
+        let (layer, below) = (&mut head[i * facets..], &tail[..facets]);
+        let mut rest_row = carried.values.row_mut(i);
+        let rest = rest_row.as_slice_mut().expect("an array of its own, in order");
+        let [b0, b1, b2, b3] = &mut bufs;
+        let mut jobs: Vec<GroundShare<'_>> = {
+            let mut layer = cut(layer, bounds).into_iter();
+            let mut above_ = cut(&mut above, bounds).into_iter();
+            let mut k_up_ = cut(&mut k_up, bounds).into_iter();
+            let mut rest_ = cut(rest, bounds).into_iter();
+            let mut phi_next_ = cut(&mut phi_next, bounds).into_iter();
+            let mut lk_here_ = cut(&mut lk_here, bounds).into_iter();
+            let mut lk_next_ = cut(&mut lk_next, bounds).into_iter();
+            let mut lc_ = cut(&mut lc, bounds).into_iter();
+            let mut b0_ = cut(&mut b0.values, bounds).into_iter();
+            let mut b1_ = cut(&mut b1.values, bounds).into_iter();
+            let mut b2_ = cut(&mut b2.values, bounds).into_iter();
+            let mut b3_ = cut(&mut b3.values, bounds).into_iter();
+            let phi_here = &phi_here;
+            fn next<'a>(it: &mut std::vec::IntoIter<&'a mut [Float]>) -> &'a mut [Float] {
+                it.next().expect("a piece a share")
+            }
+            bounds
+                .windows(2)
+                .map(|w| GroundShare {
+                    f0: w[0],
+                    layer: next(&mut layer),
+                    below: &below[w[0]..w[1]],
+                    above: next(&mut above_),
+                    k_up: next(&mut k_up_),
+                    rest: next(&mut rest_),
+                    phi_here: if radiative { &phi_here[w[0]..w[1]] } else { &[] },
+                    phi_next: next(&mut phi_next_),
+                    lk_here: next(&mut lk_here_),
+                    lk_next: next(&mut lk_next_),
+                    lc: next(&mut lc_),
+                    bufs: [next(&mut b0_), next(&mut b1_), next(&mut b2_), next(&mut b3_)],
+                })
+                .collect()
+        };
+        let stats = on_threads(&mut jobs, |s| {
+            let n = s.layer.len();
+            let k_here = src[0].piece(std::mem::take(&mut s.bufs[0]), s.f0);
+            let k_next = src[1].piece(std::mem::take(&mut s.bufs[1]), s.f0);
+            let rho = src[2].piece(std::mem::take(&mut s.bufs[2]), s.f0);
+            let c = src[3].piece(std::mem::take(&mut s.bufs[3]), s.f0);
+            let (k_here, k_next) = if radiative {
+                for (o, &v) in s.phi_next.iter_mut().zip(s.below.iter()) {
+                    *o = laws.conductivity(v);
+                }
+                for f in 0..n {
+                    s.lk_here[f] = k_here[f] * s.phi_here[f];
+                    s.lk_next[f] = k_next[f] * s.phi_next[f];
+                }
+                (&*s.lk_here, &*s.lk_next)
+            } else {
+                (k_here, k_next)
+            };
+            let c = if capacity {
+                for ((o, &v), &constant) in s.lc.iter_mut().zip(s.layer.iter()).zip(c) {
+                    *o = laws.heat_capacity(v, constant);
+                }
+                &*s.lc
+            } else {
+                c
+            };
+            step(&mut *s.layer, s.below, &mut *s.above, &mut *s.k_up, (k_here, k_next, rho, c), &mut *s.rest, dtdz2)
+        });
+        drop(jobs);
+        let (mut worst, mut least, mut lowest, mut big, mut cold) = (0.0 as Float, Float::INFINITY, 0.0 as Float, 0.0 as Float, Float::INFINITY);
+        for &(w, l, lo, b, c) in &stats {
+            worst = worst.max(w);
+            least = least.min(l);
+            lowest = lowest.min(lo);
+            big = big.max(b);
+            cold = cold.min(c);
+        }
+        if measure {
+            carried.least[i] = least;
+            carried.fast[i] = big / cold.max(Float::MIN_POSITIVE);
+        }
+        if worst > limit || lowest < 0.0 {
+            return Err(ground_unstable(i, worst, &laws));
         }
     }
     Ok(())
@@ -1636,7 +2061,7 @@ fn conduction_ground(mut t: ArrayViewMut2<'_, Float>, g: GroundView<'_>, dt: Flo
 /// took of it. Gives the largest share of the differences around a node
 /// that a step takes and, where `MEASURE`, the smallest, the smallest rate
 /// or conductivity, for the checks, and, where `MEASURE`, the layer's
-/// largest step over its coldest temperature.
+/// largest step and its coldest temperature, whose ratio is its measure.
 #[inline(always)]
 fn step_layer<const CARRY: bool, const MEASURE: bool>(
     layer: &mut [Float],
@@ -1646,7 +2071,7 @@ fn step_layer<const CARRY: bool, const MEASURE: bool>(
     (k_here, k_next, rho, c): (&[Float], &[Float], &[Float], &[Float]),
     rest: &mut [Float],
     dtdz2: Float,
-) -> (Float, Float, Float, Float) {
+) -> (Float, Float, Float, Float, Float) {
     let n = layer.len();
     let (below, above, k_up, rest) = (&below[..n], &mut above[..n], &mut k_up[..n], &mut rest[..n]);
     let (k_here, k_next, rho, c) = (&k_here[..n], &k_next[..n], &rho[..n], &c[..n]);
@@ -1678,7 +2103,7 @@ fn step_layer<const CARRY: bool, const MEASURE: bool>(
         above[f] = v;
         k_up[f] = kd;
     }
-    (worst, least, lowest, big / cold.max(Float::MIN_POSITIVE))
+    (worst, least, lowest, big, cold)
 }
 
 /// A row filled out from a broadcast one, remembering the value it holds,
