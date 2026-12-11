@@ -71,6 +71,11 @@ struct Params {
 // `radiance`: the facets' flat parts (their stepper's temperatures, `flat[f * layers]`), and one value a facet out.
 @group(0) @binding(12) var<storage, read> flat: array<f32>;
 @group(0) @binding(13) var<storage, read_write> seen: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(14) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 const PI: f32 = 3.14159265358979;
 
@@ -154,12 +159,11 @@ fn emitted(e: f32, t: f32) -> f32 {
 
 // Each triangle of a facet: what it absorbs of the direct sunlight, the sunlight it scatters first with what it
 // scatters of the sky's, and its thermal emission with what it reflects of the sky's.
-@compute @workgroup_size(64)
-fn sunlit(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn sunlit_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     let n = p.n_elements;
     if (i >= p.n_facets * n) {
-        return;
+        return false;
     }
     let f = i / n;
     let k = i % n;
@@ -190,41 +194,86 @@ fn sunlit(@builtin(global_invocation_id) gid: vec3<u32>) {
         x0ir = x0ir + (1.0 - e) * sky * eir;
     }
     sources[3u * i + 2u] = x0ir;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn sunlit(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (sunlit_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // For what an observer sees: each triangle's radiance in the band, the radiosity's source on channel 1.
-@compute @workgroup_size(64)
-fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn emit_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     let n = p.n_elements;
     if (i >= p.n_facets * n) {
-        return;
+        return false;
     }
     let f = i / n;
     let e = facets[f * 14u + 10u];
     sources[3u * i + 1u] = emitted(e, temperatures[i * p.layers]);
     sources[3u * i + 2u] = 0.0;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn emit(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (emit_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // `y = x0`: the radiosities' start.
-@compute @workgroup_size(64)
-fn seed(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn seed_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     if (i >= p.n_facets * p.n_elements) {
-        return;
+        return false;
     }
     y[2u * i] = sources[3u * i + 1u];
     y[2u * i + 1u] = sources[3u * i + 2u];
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn seed(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (seed_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // `y = x0 + c V x`: a bounce more of both radiosities, `c` the albedo for the first (the emissivity's complement
 // on channel 1) and `1 - e` for the second.
-@compute @workgroup_size(64)
-fn bounce(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bounce_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     let n = p.n_elements;
     if (i >= p.n_facets * n) {
-        return;
+        return false;
     }
     let f = i / n;
     let k = i % n;
@@ -253,16 +302,31 @@ fn bounce(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     y[2u * i] = sources[3u * i + 1u] + c0 * s0;
     y[2u * i + 1u] = sources[3u * i + 2u] + c1 * s1;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn bounce(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (bounce_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // What each triangle absorbs: the direct sunlight's share, and what it takes of the others' radiosities and of
 // the sky's light, into the stepper's fluxes.
-@compute @workgroup_size(64)
-fn absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn absorb_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     let n = p.n_elements;
     if (i >= p.n_facets * n) {
-        return;
+        return false;
     }
     let f = i / n;
     let k = i % n;
@@ -292,20 +356,35 @@ fn absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
         s1 = 0.0;
     }
     flux_out[i] = sources[3u * i] + (1.0 - a0) * (s0 + sky * ev) + e * (s1 + sky * eir);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn absorb(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (absorb_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // What each facet sends toward the observer in `dir`, per unit of its area: its flat part's and its relief's,
 // the mean radiance of what is seen of the relief (channel 0 of `x`) times the facet's projection.
-@compute @workgroup_size(64)
-fn radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn radiance_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * p.stride + gid.x;
     if (f >= p.n_facets) {
-        return;
+        return false;
     }
     let o = local_dir(f);
     if (o.z <= 0.0) {
         seen[f] = 0.0;
-        return;
+        return true;
     }
     let n = p.n_elements;
     var sent = 0.0;
@@ -325,4 +404,20 @@ fn radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let e = facets[f * 14u + 10u];
     let flat_part = emitted(e, flat[f * p.layers]) * o.z;
     seen[f] = (1.0 - p.density) * flat_part + p.density * relief;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn radiance(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (radiance_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

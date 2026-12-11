@@ -8,6 +8,10 @@
 //! than the passes. So the number of passes is decided here before anything is sent: each pass shrinks what is
 //! left by at most the largest of `reflectivity x row sum` over the facets, which is known from the view factors
 //! and the surfaces, and the passes are as many as bring that under the tolerance.
+//!
+//! Every thread of every pass counts itself (`gpu::Tally`), and every readback on the context checks the counts:
+//! `absorbed` is given again until each of its passes ran whole; an `exchange` cut short by the system, whose
+//! sums went into the steppers' fluxes, is an error at the next readback.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -17,7 +21,7 @@ use wgpu::util::DeviceExt;
 
 use super::exchange::{Absorbed, Bounces, ViewFactors, check};
 use crate::Float;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 use crate::util::STEFAN_BOLTZMANN;
 
 /// `Params` of `shaders/tpm_exchange.wgsl`, field for field.
@@ -58,6 +62,8 @@ pub struct GpuExchange {
     scatter: wgpu::ComputePipeline,
     /// What a body without craters binds where the craters' incoming light would be.
     nowhere: wgpu::Buffer,
+    /// The threads of every pass, a facet each, that ran to their end.
+    tally: Tally,
 }
 
 /// A body as `GpuExchange::exchange` takes it: its stepper, its facets the next ones of the exchange's, and its
@@ -131,6 +137,7 @@ impl GpuExchange {
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
+        let tally = Tally::new(&ctx, format!("the exchange between {n} facets"), n as u64);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tpm exchange"),
             entries: &[
@@ -152,6 +159,7 @@ impl GpuExchange {
                 storage(6, true),
                 storage(7, false),
                 storage(8, false),
+                storage(9, false),
             ],
         });
         let bind = |before: &wgpu::Buffer, after: &wgpu::Buffer| {
@@ -168,6 +176,7 @@ impl GpuExchange {
                     whole(6, before),
                     whole(7, after),
                     whole(8, &out),
+                    whole(9, tally.buffer()),
                 ],
             })
         };
@@ -226,6 +235,7 @@ impl GpuExchange {
             scatter,
             nowhere,
             props: props_buf,
+            tally,
         })
     }
 
@@ -284,6 +294,7 @@ impl GpuExchange {
                     whole(3, b.stepper.temperatures_buffer()),
                     whole(4, &self.given),
                     whole(8, b.stepper.incident_buffer().0),
+                    whole(9, self.tally.buffer()),
                 ],
             });
             let incoming = match b.craters.as_mut() {
@@ -293,15 +304,15 @@ impl GpuExchange {
             let scatter = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tpm exchange scatter"),
                 layout: &self.scatter.get_bind_group_layout(0),
-                entries: &[whole(0, &params), whole(5, &self.out), whole(6, b.stepper.flux_buffer()), whole(7, &incoming)],
+                entries: &[whole(0, &params), whole(5, &self.out), whole(6, b.stepper.flux_buffer()), whole(7, &incoming), whole(9, self.tally.buffer())],
             });
-            ios.push((gather, scatter, (gx, gy)));
+            ios.push((gather, scatter, (gx, gy), n as u64));
             offset += n as u32;
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm exchange in the loop"), timestamp_writes: None });
             pass.set_pipeline(&self.gather);
-            for (gather, _, (gx, gy)) in &ios {
+            for (gather, _, (gx, gy), _) in &ios {
                 pass.set_bind_group(0, Some(gather), &[]);
                 pass.dispatch_workgroups(*gx, *gy, 1);
             }
@@ -320,12 +331,21 @@ impl GpuExchange {
             pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
             pass.set_pipeline(&self.scatter);
-            for (_, scatter, (gx, gy)) in &ios {
+            for (_, scatter, (gx, gy), _) in &ios {
                 pass.set_bind_group(0, Some(scatter), &[]);
                 pass.dispatch_workgroups(*gx, *gy, 1);
             }
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        // Each body's gather and scatter, a dispatch of its facets (counted from 0); the series, `passes` and the
+        // absorbed.
+        for (_, _, _, n) in &ios {
+            self.tally.given_range(0, *n);
+            self.tally.given_range(0, *n);
+        }
+        for _ in 0..passes + 1 {
+            self.tally.given();
+        }
         Ok(())
     }
 
@@ -375,27 +395,33 @@ impl GpuExchange {
         // What each facet scatters of the direct sunlight, in single precision as the shader multiplied it.
         let given: Vec<f32> = (0..n).flat_map(|i| [incident.map_or(0.0, |s| direct[i] as f32 * s[i] as f32), temperature.map_or(0.0, |t| t[i] as f32)]).collect();
         self.ctx.queue.write_buffer(&self.given, 0, bytemuck::cast_slice(&given));
-
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm exchange") });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm exchange"), timestamp_writes: None });
-            // the sources go to the second array; each pass then reads the array the one before wrote
-            let mut turn = 0;
-            pass.set_pipeline(&self.source);
-            pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
-            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
-            pass.set_pipeline(&self.bounce);
-            for _ in 1..passes {
+        // Given until each pass ran whole.
+        self.ctx.until_finished(&[&self.tally], "the exchange between facets", || {
+            let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm exchange") });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm exchange"), timestamp_writes: None });
+                // the sources go to the second array; each pass then reads the array the one before wrote
+                let mut turn = 0;
+                pass.set_pipeline(&self.source);
+                pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
+                pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+                pass.set_pipeline(&self.bounce);
+                for _ in 1..passes {
+                    turn = 1 - turn;
+                    pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
+                    pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+                }
                 turn = 1 - turn;
+                pass.set_pipeline(&self.absorb);
                 pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
                 pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
             }
-            turn = 1 - turn;
-            pass.set_pipeline(&self.absorb);
-            pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
-            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
-        }
-        self.ctx.queue.submit([encoder.finish()]);
+            self.ctx.submit(encoder.finish());
+            for _ in 0..passes + 1 {
+                self.tally.given();
+            }
+            Ok(())
+        })?;
         let flat = self.ctx.read_f32(&self.out, &self.readback, 2 * n as u64)?;
         Ok(Absorbed {
             scattered: (0..n).map(|i| if incident.is_some() { flat[2 * i] as Float } else { 0.0 }).collect(),

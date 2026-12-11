@@ -34,12 +34,16 @@ struct Io {
 @group(0) @binding(5) var<storage, read> absorbed: array<f32>;
 @group(0) @binding(6) var<storage, read_write> into: array<f32>;
 @group(0) @binding(7) var<storage, read_write> incoming: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(9) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
-@compute @workgroup_size(64)
-fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn gather_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * io.stride + gid.x;
     if (f >= io.n) {
-        return;
+        return false;
     }
     let k = io.offset + f;
     let a = props[2u * k];
@@ -51,13 +55,28 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     given[2u * k] = scattered;
     given[2u * k + 1u] = t[f * io.layers];
+    return true;
 }
 
 @compute @workgroup_size(64)
-fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn gather(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (gather_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
+}
+
+fn scatter_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * io.stride + gid.x;
     if (f >= io.n) {
-        return;
+        return false;
     }
     let k = io.offset + f;
     let s = absorbed[2u * k];
@@ -66,5 +85,21 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (io.craters == 1u) {
         incoming[2u * f] = s;
         incoming[2u * f + 1u] = th;
+    }
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (scatter_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
     }
 }

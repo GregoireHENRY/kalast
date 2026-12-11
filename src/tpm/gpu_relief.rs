@@ -5,6 +5,10 @@
 //! write what each triangle absorbs where the stepper reads it: the sunlight past the relief by the horizons' table,
 //! and the exchange inside the relief, followed by a fixed number of bounces that leaves the radiosities within
 //! `1e-7` of their sum to every order. A step sends the Sun's direction and the sunlight, and nothing comes back.
+//!
+//! Every pass counts its threads (`gpu::Tally`: the elements' passes and the facets' each their own), checked at
+//! every readback on the context: `radiance` is given again until each of its passes ran whole; a step's passes
+//! cut short are an error at the next readback.
 
 use std::sync::Arc;
 
@@ -18,7 +22,7 @@ use super::gpu_stepper::GpuStepper;
 use super::relief::{Bounces, ReliefColumns};
 use super::stepper::Scheme;
 use crate::Float;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 
 /// `Params` of `shaders/tpm_relief.wgsl`, field for field.
 #[repr(C)]
@@ -85,6 +89,9 @@ pub struct GpuReliefColumns {
     seen: wgpu::Buffer,
     readback: wgpu::Buffer,
     pipelines: [wgpu::ComputePipeline; 6],
+    /// The threads that ran to their end: of the passes over the elements, and of the facets' pass.
+    columns_tally: Tally,
+    facets_tally: Tally,
     laws: Laws,
     has_incoming: bool,
     /// Bounces a step, and for what an observer sees.
@@ -182,6 +189,8 @@ impl GpuReliefColumns {
                 mapped_at_creation: false,
             }),
             pipelines: ["sunlit", "emit", "seed", "bounce", "absorb", "radiance"].map(pipeline),
+            columns_tally: Tally::new(&ctx, format!("the relief's passes over {} elements", columns.columns()), columns.columns() as u64),
+            facets_tally: Tally::new(&ctx, format!("the relief's pass of {facets} facets"), facets as u64),
             laws,
             has_incoming: false,
             rounds,
@@ -308,13 +317,23 @@ impl GpuReliefColumns {
 
     /// `seed` and `rounds` of `bounce`: the radiosities from `sources`, left in the buffer it returns.
     fn follow(&self, encoder: &mut wgpu::CommandEncoder, rounds: usize) -> &wgpu::Buffer {
-        let seed = self.bind(2, &[whole(0, &self.params), whole(5, &self.sources), whole(10, &self.ping)]);
+        let seed = self.bind(2, &[whole(0, &self.params), whole(5, &self.sources), whole(10, &self.ping), whole(14, self.columns_tally.buffer())]);
         self.dispatch_one(encoder, 2, &seed, self.dispatch);
         let (mut cur, mut other) = (&self.ping, &self.pong);
         for _ in 0..rounds {
             let b = self.bind(
                 3,
-                &[whole(0, &self.params), whole(3, &self.facets), whole(5, &self.sources), whole(6, &self.start), whole(7, &self.index), whole(8, &self.factor), whole(9, cur), whole(10, other)],
+                &[
+                    whole(0, &self.params),
+                    whole(3, &self.facets),
+                    whole(5, &self.sources),
+                    whole(6, &self.start),
+                    whole(7, &self.index),
+                    whole(8, &self.factor),
+                    whole(9, cur),
+                    whole(10, other),
+                    whole(14, self.columns_tally.buffer()),
+                ],
             );
             self.dispatch_one(encoder, 3, &b, self.dispatch);
             std::mem::swap(&mut cur, &mut other);
@@ -327,7 +346,18 @@ impl GpuReliefColumns {
         let p = self.params(sun, flux, 0, None)?;
         self.ctx.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm relief step") });
-        let sunlit = self.bind(0, &[whole(0, &self.params), whole(1, &self.geom), whole(2, &self.horizon), whole(3, &self.facets), whole(4, self.stepper.temperatures_buffer()), whole(5, &self.sources)]);
+        let sunlit = self.bind(
+            0,
+            &[
+                whole(0, &self.params),
+                whole(1, &self.geom),
+                whole(2, &self.horizon),
+                whole(3, &self.facets),
+                whole(4, self.stepper.temperatures_buffer()),
+                whole(5, &self.sources),
+                whole(14, self.columns_tally.buffer()),
+            ],
+        );
         self.dispatch_one(&mut encoder, 0, &sunlit, self.dispatch);
         let x = self.follow(&mut encoder, self.rounds);
         let absorb = self.bind(
@@ -342,10 +372,15 @@ impl GpuReliefColumns {
                 whole(8, &self.factor),
                 whole(9, x),
                 whole(11, self.stepper.flux_buffer()),
+                whole(14, self.columns_tally.buffer()),
             ],
         );
         self.dispatch_one(&mut encoder, 4, &absorb, self.dispatch);
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        // sunlit, seed, the rounds, absorb
+        for _ in 0..self.rounds + 3 {
+            self.columns_tally.given();
+        }
         Ok(())
     }
 
@@ -370,6 +405,9 @@ impl GpuReliefColumns {
 
     /// The triangles' temperatures, `(layers, columns)` as `core::columns` lays them out.
     pub fn upload(&mut self, t: ArrayView2<'_, Float>) -> Result<()> {
+        // The columns given anew: what the relief's passes computed before no longer bears on them.
+        self.columns_tally.clear();
+        self.facets_tally.clear();
         self.stepper.upload(t)
     }
 
@@ -389,25 +427,33 @@ impl GpuReliefColumns {
         {
             bail!("a wavelength of {w} m: it must be positive");
         }
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm relief radiance") });
         let p = self.params(observer, 0.0, 1, wavelength)?;
         self.ctx.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-        let emit = self.bind(1, &[whole(0, &self.params), whole(3, &self.facets), whole(4, self.stepper.temperatures_buffer()), whole(5, &self.sources)]);
-        self.dispatch_one(&mut encoder, 1, &emit, self.dispatch);
-        let x = self.follow(&mut encoder, self.rounds_seen);
-        // The facets' pass reads the same parameters with the facets' dispatch width: a second uniform.
-        let pf = Params { stride: self.dispatch_facets.2, ..p };
-        let params_f = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tpm relief radiance params"),
-            contents: bytemuck::bytes_of(&pf),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let radiance = self.bind(
-            5,
-            &[whole(0, &params_f), whole(1, &self.geom), whole(2, &self.horizon), whole(3, &self.facets), whole(9, x), whole(12, flat.temperatures_buffer()), whole(13, &self.seen)],
-        );
-        self.dispatch_one(&mut encoder, 5, &radiance, self.dispatch_facets);
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.until_finished(&[&self.columns_tally, &self.facets_tally], "the relief's radiance", || {
+            let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm relief radiance") });
+            let emit = self.bind(1, &[whole(0, &self.params), whole(3, &self.facets), whole(4, self.stepper.temperatures_buffer()), whole(5, &self.sources), whole(14, self.columns_tally.buffer())]);
+            self.dispatch_one(&mut encoder, 1, &emit, self.dispatch);
+            let x = self.follow(&mut encoder, self.rounds_seen);
+            // The facets' pass reads the same parameters with the facets' dispatch width: a second uniform.
+            let pf = Params { stride: self.dispatch_facets.2, ..p };
+            let params_f = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tpm relief radiance params"),
+                contents: bytemuck::bytes_of(&pf),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let radiance = self.bind(
+                5,
+                &[whole(0, &params_f), whole(1, &self.geom), whole(2, &self.horizon), whole(3, &self.facets), whole(9, x), whole(12, flat.temperatures_buffer()), whole(13, &self.seen), whole(14, self.facets_tally.buffer())],
+            );
+            self.dispatch_one(&mut encoder, 5, &radiance, self.dispatch_facets);
+            self.ctx.submit(encoder.finish());
+            // emit, seed, the rounds seen; the facets'
+            for _ in 0..self.rounds_seen + 2 {
+                self.columns_tally.given();
+            }
+            self.facets_tally.given();
+            Ok(())
+        })?;
         self.ctx.read_f32(&self.seen, &self.readback, self.columns.facets() as u64)
     }
 }

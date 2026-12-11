@@ -13,11 +13,9 @@
 //! A pass may not finish. macOS aborts a command buffer of a process that keeps the GPU from the screen ("Impacting
 //! Interactivity" in the system's log, seen on an M-series laptop for the facets' pass queued behind the radiances'
 //! hundreds of submissions): the threads it had not reached write nothing, the rest of the command buffer runs, and
-//! wgpu reports nothing. So the passes that make the radiances and the facets' count the threads that reach their
-//! end (`done`), the host reads the counts back before it uses what a pass wrote, and a pass that fell short is run
-//! again after a pause that grows (the system aborts at once what is given back at once: three tries in a fifth of
-//! a second were seen to fail), an error after `TRIES`. Reading the counts back is also the wait that keeps the
-//! queue short. The steps' passes are not counted: each is a few milliseconds.
+//! wgpu reports nothing. So every pass counts the threads that reach their end (`gpu::Tally`): the radiances' and
+//! the facets' are given until every thread has run (`Context::until_finished`, a latitude or a pass of facets at a
+//! time, which also keeps the queue short), and the steps' and `keep`'s are checked before the run returns.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,19 +31,13 @@ use super::relief::{Bounces, Emission, Physics, Relief, ReliefColumns};
 use super::roughness::{C1, C2};
 use super::stepper::Scheme;
 use crate::Float;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 
 const PI: f64 = std::f64::consts::PI;
 
 /// Facets a submission of the radiance's pass: a pass of any size stays a short one (a tenth of a second on a
 /// laptop's GPU for a relief of 2048 triangles), which neither Windows resets nor macOS aborts as a rule.
 const FACETS_A_PASS: usize = 1 << 14;
-/// Threads a count of `done`: the shader's `>> 10`.
-const BLOCK: usize = 1 << 10;
-/// Times a pass is given to the GPU before its not finishing is an error, and the pause before the first new try
-/// (ms), three times longer before each next: 5 ms to 3.6 s, 5.5 s in all.
-const TRIES: usize = 8;
-const PAUSE_MS: u64 = 5;
 
 const KEEP: usize = 0;
 const EMIT: usize = 1;
@@ -140,9 +132,10 @@ pub struct GpuReliefProfiles {
     factor: wgpu::Buffer,
     /// The triangles' surfaces through the last turn, `(latitude, step, triangle)`.
     kept: wgpu::Buffer,
-    /// The threads that ran to their end since it was cleared, a count a block of `BLOCK`, and its readback.
-    done: wgpu::Buffer,
-    done_back: wgpu::Buffer,
+    /// The threads of `keep`, of a latitude's radiances and of a pass of facets that ran to their end.
+    kept_tally: Tally,
+    latitude_tally: Tally,
+    facets_tally: Tally,
     /// Passes run again because the GPU had not finished them.
     redone: AtomicUsize,
     pipelines: [wgpu::ComputePipeline; 4],
@@ -200,18 +193,22 @@ impl GpuReliefProfiles {
         let surfaces = gpu.stepper().temperatures_buffer().clone();
         let cells = this.columns.columns();
         let dispatch = Context::dispatch_2d(cells as u64);
-        let keep = this.bind(KEEP, &[whole(0, &this.params), whole(3, &surfaces), whole(4, &this.kept)]);
+        let keep = this.bind(KEEP, &[whole(0, &this.params), whole(3, &surfaces), whole(4, &this.kept), whole(16, this.kept_tally.buffer())]);
         for turn in 0..rotations {
             for (m, sun) in suns.iter().enumerate() {
                 gpu.step_sun(sun.map(|v| v as f32), flux as f32, dt)?;
                 if turn + 1 == rotations {
                     let p = Params { count: cells as u32, stride: dispatch.2, layers: layers as u32, step: m as u32, ..this.base() };
                     this.submit(&p, |encoder| this.dispatch_one(encoder, KEEP, &keep, dispatch));
+                    this.kept_tally.given();
                 }
             }
             // A turn done before the next is given, so that what waits on the queue stays a turn's.
             this.wait()?;
         }
+        // Every pass of the turns ran whole (the columns' steps, `keep`), checked while the columns are kept.
+        this.ctx.verify_all()?;
+        drop(gpu);
         Ok(this)
     }
 
@@ -243,8 +240,6 @@ impl GpuReliefProfiles {
             (true, Bounces::One) => 1,
             (true, Bounces::All) => rounds_for(1.0 - emissivity),
         };
-        // A count a block of threads, for the largest pass counted: a latitude's steps, or a pass of facets.
-        let blocks = (steps * n).max(FACETS_A_PASS).div_ceil(BLOCK) as u64;
         let device = &ctx.device;
         let none = wgpu::BufferUsages::empty();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -274,8 +269,9 @@ impl GpuReliefProfiles {
             index: stored(device, "tpm relief profiles index", bytemuck::cast_slice(&index), none),
             factor: stored(device, "tpm relief profiles factor", bytemuck::cast_slice(&factor), none),
             kept: empty(device, "tpm relief profiles kept", kept, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC),
-            done: empty(device, "tpm relief profiles done", blocks, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC),
-            done_back: empty(device, "tpm relief profiles done, read back", blocks, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            kept_tally: Tally::new(&ctx, "the relief's surfaces kept at each step of the last turn", columns.columns() as u64),
+            latitude_tally: Tally::new(&ctx, "the radiances of a latitude's relief", (steps * n) as u64),
+            facets_tally: Tally::new(&ctx, "a pass of facets over the relief's radiances", FACETS_A_PASS as u64),
             redone: AtomicUsize::new(0),
             pipelines: ["keep", "emit", "bounce", "radiance"].map(pipeline),
             radiances: Mutex::new(None),
@@ -372,31 +368,7 @@ impl GpuReliefProfiles {
         self.ctx.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(p));
         let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm relief profiles") });
         encode(&mut encoder);
-        self.ctx.queue.submit([encoder.finish()]);
-    }
-
-    /// The counts of `threads` threads set to 0, with the next submission.
-    fn clear_done(&self, threads: usize) {
-        self.ctx.queue.write_buffer(&self.done, 0, &vec![0u8; 4 * threads.div_ceil(BLOCK)]);
-    }
-
-    /// Whether each of `threads` threads ran to its end in each of the `passes` passes given since the counts were
-    /// cleared. Blocks on a readback, so that what was given is done when this returns.
-    fn finished(&self, threads: usize, passes: usize) -> Result<bool> {
-        let blocks = threads.div_ceil(BLOCK);
-        let counts = self.ctx.read_f32(&self.done, &self.done_back, blocks as u64)?;
-        Ok(counts.iter().enumerate().all(|(b, c)| c.to_bits() as usize == passes * BLOCK.min(threads - b * BLOCK)))
-    }
-
-    /// A pass that the GPU did not finish, counted, and a pause before it is given again; an error at the last try.
-    fn again(&self, tries: &mut usize, what: &str) -> Result<()> {
-        *tries += 1;
-        self.redone.fetch_add(1, Ordering::Relaxed);
-        if *tries >= TRIES {
-            bail!("the GPU did not finish {what} in {TRIES} tries: something stops its passes before their end (on macOS, a process that keeps the GPU from the screen)");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(PAUSE_MS * 3u64.pow(*tries as u32 - 1)));
-        Ok(())
+        self.ctx.submit(encoder.finish());
     }
 
     fn wait(&self) -> Result<()> {
@@ -440,9 +412,10 @@ impl GpuReliefProfiles {
         };
         let table = stored(device, "tpm relief profiles band", bytemuck::cast_slice(&table), wgpu::BufferUsages::empty());
         let dispatch = Context::dispatch_2d(chunk);
-        let emit = self.bind(EMIT, &[whole(0, &self.params), whole(4, &self.kept), whole(5, &table), whole(10, &r.ping), whole(11, &r.sources), whole(16, &self.done)]);
+        let done = self.latitude_tally.buffer();
+        let emit = self.bind(EMIT, &[whole(0, &self.params), whole(4, &self.kept), whole(5, &table), whole(10, &r.ping), whole(11, &r.sources), whole(16, done)]);
         let bounce = |x: &wgpu::Buffer, y: &wgpu::Buffer| {
-            self.bind(BOUNCE, &[whole(0, &self.params), whole(6, &self.start), whole(7, &self.index), whole(8, &self.factor), whole(9, x), whole(10, y), whole(11, &r.sources), whole(16, &self.done)])
+            self.bind(BOUNCE, &[whole(0, &self.params), whole(6, &self.start), whole(7, &self.index), whole(8, &self.factor), whole(9, x), whole(10, y), whole(11, &r.sources), whole(16, done)])
         };
         let bounces = [bounce(&r.ping, &r.pong), bounce(&r.pong, &r.ping)];
         let last = if self.rounds_seen % 2 == 0 { &r.ping } else { &r.pong };
@@ -450,18 +423,16 @@ impl GpuReliefProfiles {
             // A latitude a submission, and a bounce one: none long, whatever the relief. Kept only once every
             // thread of every pass is counted: a latitude at a time, so that no pass waits behind another's.
             p.base = (l as u64 * chunk) as u32;
-            let mut tries = 0;
-            loop {
-                self.clear_done(chunk as usize);
+            let tries = self.ctx.until_finished(&[&self.latitude_tally], "the radiances of a latitude's relief", || {
                 self.submit(&p, |encoder| self.dispatch_one(encoder, EMIT, &emit, dispatch));
+                self.latitude_tally.given();
                 for round in 0..self.rounds_seen {
                     self.submit(&p, |encoder| self.dispatch_one(encoder, BOUNCE, &bounces[round % 2], dispatch));
+                    self.latitude_tally.given();
                 }
-                if self.finished(chunk as usize, 1 + self.rounds_seen)? {
-                    break;
-                }
-                self.again(&mut tries, "the radiances of a latitude")?;
-            }
+                Ok(())
+            })?;
+            self.redone.fetch_add(tries, Ordering::Relaxed);
             self.submit(&p, |encoder| encoder.copy_buffer_to_buffer(last, 0, &r.all, 4 * l as u64 * chunk, 4 * chunk));
         }
         r.key = Some(key);
@@ -550,21 +521,18 @@ impl GpuReliefProfiles {
         let readback = empty(device, "tpm relief profiles seen, read back", facets as u64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let b = self.bind(
             RADIANCE,
-            &[whole(0, &self.params), whole(1, &self.geom), whole(2, &self.horizon), whole(12, &r.all), whole(13, &looks), whole(14, &which), whole(15, &seen), whole(16, &self.done)],
+            &[whole(0, &self.params), whole(1, &self.geom), whole(2, &self.horizon), whole(12, &r.all), whole(13, &looks), whole(14, &which), whole(15, &seen), whole(16, self.facets_tally.buffer())],
         );
         for first in (0..facets).step_by(FACETS_A_PASS) {
             let end = (first + FACETS_A_PASS).min(facets);
             let dispatch = Context::dispatch_2d((end - first) as u64);
             let p = Params { base: first as u32, count: end as u32, stride: dispatch.2, ..self.base() };
-            let mut tries = 0;
-            loop {
-                self.clear_done(end - first);
+            let tries = self.ctx.until_finished(&[&self.facets_tally], "a pass of facets over the relief's radiances", || {
                 self.submit(&p, |encoder| self.dispatch_one(encoder, RADIANCE, &b, dispatch));
-                if self.finished(end - first, 1)? {
-                    break;
-                }
-                self.again(&mut tries, "a pass of facets")?;
-            }
+                self.facets_tally.given_range(0, (end - first) as u64);
+                Ok(())
+            })?;
+            self.redone.fetch_add(tries, Ordering::Relaxed);
         }
         Ok(self.ctx.read_f32(&seen, &readback, facets as u64)?.into_iter().map(|v| v as Float).collect())
     }
@@ -737,11 +705,15 @@ mod tests {
         let again = gpu.radiance(&normals, [1.0, 0.3, 0.2], &observer, Emission::Wavelength(9e-6)).unwrap();
         assert_eq!(once, again);
         assert_eq!((once[0], once[5]), (0.0, 0.0));
-        // The counts of the last pass, six facets: finished as it ran, and not had a thread more or a pass more been
-        // asked of it, which is how a pass cut short is told.
-        assert!(gpu.finished(normals.len(), 1).unwrap());
-        assert!(!gpu.finished(normals.len() + 1, 1).unwrap());
-        assert!(!gpu.finished(normals.len(), 2).unwrap());
+        // The counts of the last pass, six facets: finished as it ran; short, had a thread more or a pass more been
+        // given than ran, which is how a pass cut short is told.
+        assert!(gpu.ctx.finished(&gpu.facets_tally).unwrap());
+        gpu.facets_tally.given_range(0, 1);
+        assert!(!gpu.ctx.finished(&gpu.facets_tally).unwrap());
+        gpu.facets_tally.clear();
+        gpu.facets_tally.given_range(0, normals.len() as u64);
+        assert!(!gpu.ctx.finished(&gpu.facets_tally).unwrap());
+        gpu.facets_tally.clear();
         assert_eq!(gpu.redone(), 0);
         let most = want.iter().fold(0.0f64, |m, v| m.max((*v as f64).abs()));
         for (g, w) in once.iter().zip(&want) {

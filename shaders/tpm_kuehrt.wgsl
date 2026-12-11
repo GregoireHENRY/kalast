@@ -55,6 +55,11 @@ struct Params {
 @group(0) @binding(4) var<storage, read> lit: array<f32>;
 // Each facet's reflectance in the band, or one for all.
 @group(0) @binding(5) var<storage, read> reflectance: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(6) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 const PI: f32 = 3.14159265358979;
 
@@ -174,27 +179,41 @@ fn ratio(g: vec3<f32>) -> f32 {
     return r;
 }
 
-@compute @workgroup_size(64)
-fn correction(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn correction_counted(gid: vec3<u32>) -> bool {
     let k = gid.y * p.stride + gid.x;
     if (k >= p.n_items) {
-        return;
+        return false;
     }
     var g = vec3<f32>(items[3u * k], items[3u * k + 1u], items[3u * k + 2u]);
     if (p.from_normals == 1u) {
         g = angles_of(g);
     }
     out[k] = ratio(g);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn correction(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (correction_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // What facet `k` sends toward the observer in the band, as a pixel sees it: `R L + rho E mu0 lit / pi`, `L` the
 // band radiance of its temperature, `R` the correction where the surface is rough and the emission and the
 // incidence under their bounds, and the sunlight a Lambertian facet of reflectance `rho` sends back.
-@compute @workgroup_size(64)
-fn observed(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn observed_counted(gid: vec3<u32>) -> bool {
     let k = gid.y * p.stride + gid.x;
     if (k >= p.n_items) {
-        return;
+        return false;
     }
     let g = angles_of(vec3<f32>(items[3u * k], items[3u * k + 1u], items[3u * k + 2u]));
     var r = 1.0;
@@ -214,4 +233,20 @@ fn observed(@builtin(global_invocation_id) gid: vec3<u32>) {
         v += reflectance[k * p.refl_stride] * p.irradiance * max(cos(g.x), 0.0) * share / PI;
     }
     out[k] = v;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn observed(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (observed_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

@@ -85,6 +85,15 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> w1: array<f32>;
 @group(0) @binding(7) var<storage, read_write> w2: array<f32>;
 @group(0) @binding(8) var<storage, read_write> w3: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`): each thread counts itself after its
+// last store, so that a pass the system cut short is told by its count. A thread a count here, not a workgroup a
+// count as the other passes have it: a thread solves a whole column, and the barrier a workgroup's count needs,
+// which holds every thread of it until the slowest is done, cost the steps more than the atomics it saves. A
+// count's 32 runs of 32 threads each add to a word of their own (`gpu::TALLY_LANES`, the tally made by
+// `Tally::by_thread`), the 32 threads of a run to the same word. On an RTX 5080 that costs nothing measurable,
+// where one word for a count's 1024 threads cost 3.6 to 5.1 per cent of a step and a word a thread 7.8 to 9.3.
+// The sunlight's pass adds its workgroups to the first word.
+@group(0) @binding(9) var<storage, read_write> tally: array<atomic<u32>>;
 
 fn facet_of(gid: vec3<u32>) -> u32 {
     return gid.y * params.stride + gid.x;
@@ -283,6 +292,7 @@ fn implicit(@builtin(global_invocation_id) gid: vec3<u32>) {
             t[base + j] = v + d;
         }
     }
+    atomicAdd(&tally[(((f) >> 5u) & 31u) * (arrayLength(&tally) >> 5u) + ((f) >> 10u)], 1u);
 }
 
 /// A stage of RKC, in the stages' changes from the temperatures of the
@@ -345,6 +355,7 @@ fn stage(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (params.do_base == 1u) {
         w3[base + last] = w3[base + last - 1u] + (t[base + last - 1u] - t[base + last]) + rise(f, base);
     }
+    atomicAdd(&tally[(((f) >> 5u) & 31u) * (arrayLength(&tally) >> 5u) + ((f) >> 10u)], 1u);
 }
 
 /// The end of an explicit or RKC step: the last stage's changes (`w1`)
@@ -368,4 +379,5 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         t[base + j] = next;
     }
     t[base + last] = t[base + last] + w1[base + last];
+    atomicAdd(&tally[(((f) >> 5u) & 31u) * (arrayLength(&tally) >> 5u) + ((f) >> 10u)], 1u);
 }

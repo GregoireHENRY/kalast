@@ -48,6 +48,11 @@ struct Params {
 // `radiance`: with `t` above, the facets' flat parts, `flat[f * layers]`, and one value a facet out.
 @group(0) @binding(8) var<storage, read> flat: array<f32>;
 @group(0) @binding(9) var<storage, read_write> seen: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(10) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 const PI: f32 = 3.14159265358979;
 const TAU: f32 = 6.28318530717959;
@@ -303,11 +308,10 @@ fn hidden(d: vec3<f32>) -> Shadow {
 }
 
 // What each element of each facet absorbs (W/m2).
-@compute @workgroup_size(64)
-fn absorbed(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn absorbed_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * p.stride + gid.x;
     if (f >= p.n_facets) {
-        return;
+        return false;
     }
     let n = p.n_elements;
     let first = f * n;
@@ -350,6 +354,22 @@ fn absorbed(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k = 0u; k < n; k++) {
         flux[first + k] = (1.0 - a) * p.flux * l * flux[first + k] + crater_light;
     }
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn absorbed(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (absorbed_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // Planck's radiance at `p.wavelength` (W/m2/m/sr), or `sigma T^4 / pi` over all wavelengths (W/m2/sr).
@@ -371,16 +391,15 @@ fn radiance_of(temperature: f32) -> f32 {
 
 // What each facet sends toward the observer, per unit of its area: its flat part's `e B mu_e` and its crater's,
 // with what the crater reflects, weighed by the share the craters cover.
-@compute @workgroup_size(64)
-fn radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn radiance_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * p.stride + gid.x;
     if (f >= p.n_facets) {
-        return;
+        return false;
     }
     let d = local(f, p.dir);
     if (!(d.z > 0.0)) {
         seen[f] = 0.0;
-        return;
+        return true;
     }
     let n = p.n_elements;
     let e = surface[2u * f * p.surface_stride + 1u];
@@ -396,4 +415,20 @@ fn radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let crater = shown / (f32(n) * (1.0 - s)) + d.z * (1.0 - e) * s * (all / f32(n)) / (1.0 - (1.0 - e) * s);
     let plain = e * radiance_of(flat[f * p.layers]) * d.z;
     seen[f] = (1.0 - p.density) * plain + p.density * crater;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn radiance(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (radiance_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

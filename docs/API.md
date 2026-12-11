@@ -1946,6 +1946,12 @@ schemes, the same `Properties` or `Ground` -- layered, graded, changing with
 temperature -- and the heat flow at the base. The temperatures stay on the
 GPU between steps.
 
+Every GPU class of the thermal model checks that each of its passes ran whole.
+Where the system cut one short (macOS can, on a GPU kept busy, without any
+error), a pass computed from what it is given is given again, and otherwise
+the next readback raises an error rather than return the values. At most 64
+of a context's submissions wait on the GPU at once.
+
 ```python
 from kalast._rs.tpm.gpu import GpuStepper
 

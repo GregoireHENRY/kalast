@@ -5,6 +5,9 @@
 //! writes what each element absorbs where the stepper reads it: a step sends the Sun's direction and the sunlight,
 //! and nothing comes back. The geometry is `craters`' own: the elements' shares of the sunlight are exact, the rim's
 //! shadow clipped from each element in closed form, in single precision here.
+//!
+//! Both passes count their threads (`gpu::Tally`), checked at every readback on the context: `radiance` is given
+//! again until it ran whole; a step's crater pass cut short is an error at the next readback.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -18,7 +21,7 @@ use super::craters::CraterColumns;
 use super::gpu_stepper::GpuStepper;
 use super::stepper::Scheme;
 use crate::Float;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 
 /// `Params` of `shaders/tpm_craters.wgsl`, field for field.
 #[repr(C)]
@@ -68,6 +71,8 @@ pub struct GpuCraterColumns {
     has_incoming: bool,
     seen: wgpu::Buffer,
     readback: wgpu::Buffer,
+    /// The threads of both passes, a facet each, that ran to their end.
+    tally: Tally,
     absorbed: wgpu::ComputePipeline,
     radiance: wgpu::ComputePipeline,
     absorbed_bind: wgpu::BindGroup,
@@ -160,6 +165,7 @@ impl GpuCraterColumns {
         };
         let absorbed = pipeline("absorbed");
         let radiance = pipeline("radiance");
+        let tally = Tally::new(&ctx, format!("the craters' pass of {facets} facets"), facets as u64);
         let absorbed_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tpm craters absorbed"),
             layout: &absorbed.get_bind_group_layout(0),
@@ -179,6 +185,7 @@ impl GpuCraterColumns {
                 whole(5, &incoming),
                 whole(6, stepper.temperatures_buffer()),
                 whole(7, stepper.flux_buffer()),
+                whole(10, tally.buffer()),
             ],
         });
         let (gx, gy, stride) = Context::dispatch_2d(facets as u64);
@@ -200,6 +207,7 @@ impl GpuCraterColumns {
             radiance,
             absorbed_bind,
             dispatch: (gx, gy),
+            tally,
             stride,
             ctx,
         })
@@ -302,7 +310,8 @@ impl GpuCraterColumns {
             pass.set_bind_group(0, Some(&self.absorbed_bind), &[]);
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        self.tally.given();
         Ok(())
     }
 
@@ -327,6 +336,8 @@ impl GpuCraterColumns {
 
     /// The elements' temperatures, `(layers, columns)` as `core::columns` lays them out.
     pub fn upload(&mut self, t: ArrayView2<'_, Float>) -> Result<()> {
+        // The columns given anew: what the crater passes computed before no longer bears on them.
+        self.tally.clear();
         self.stepper.upload(t)
     }
 
@@ -360,16 +371,21 @@ impl GpuCraterColumns {
                 whole(6, self.stepper.temperatures_buffer()),
                 whole(8, flat.temperatures_buffer()),
                 whole(9, &self.seen),
+                whole(10, self.tally.buffer()),
             ],
         });
-        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm craters radiance") });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm craters radiance"), timestamp_writes: None });
-            pass.set_pipeline(&self.radiance);
-            pass.set_bind_group(0, Some(&bind), &[]);
-            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
-        }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.until_finished(&[&self.tally], "the craters' radiance", || {
+            let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm craters radiance") });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm craters radiance"), timestamp_writes: None });
+                pass.set_pipeline(&self.radiance);
+                pass.set_bind_group(0, Some(&bind), &[]);
+                pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+            }
+            self.ctx.submit(encoder.finish());
+            self.tally.given();
+            Ok(())
+        })?;
         self.ctx.read_f32(&self.seen, &self.readback, self.craters.facets() as u64)
     }
 }

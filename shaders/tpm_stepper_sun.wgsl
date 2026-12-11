@@ -37,13 +37,17 @@ struct Sun {
 // One a facet: the sunlight falling on it, before its albedo (W/m2). What it scatters of the direct sunlight is
 // this less what it absorbs, whatever its albedo did with the angle: for the exchange between facets.
 @group(0) @binding(6) var<storage, read_write> incident: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(7) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 /// `S (1 - A(i)) cos(i) lit / r^2` for each facet.
-@compute @workgroup_size(64)
-fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn insolation_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * sun.stride + gid.x;
     if (f >= sun.n_facets) {
-        return;
+        return false;
     }
     let i = f * 3u;
     let p = vec3<f32>(positions[i], positions[i + 1u], positions[i + 2u]);
@@ -68,4 +72,20 @@ fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     flux[f] = sun.constant * absorbs * cosi * lit[f] / (r * r);
     incident[f] = sun.constant * cosi * lit[f] / (r * r);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn insolation(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (insolation_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

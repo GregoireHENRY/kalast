@@ -1,5 +1,7 @@
 //! Kuehrt's roughness correction on the GPU: the twin of `roughness::Crater`, the same quadrature over the
 //! crater, one thread an item, in single precision (`shaders/tpm_kuehrt.wgsl`).
+//!
+//! The pass counts its threads (`gpu::Tally`) and is given again until each ran.
 
 use std::sync::Arc;
 
@@ -7,7 +9,7 @@ use anyhow::{Result, bail};
 use wgpu::util::DeviceExt;
 
 use super::roughness::Crater;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 
 /// `Params` of `shaders/tpm_kuehrt.wgsl`, field for field.
 #[repr(C)]
@@ -124,6 +126,7 @@ impl GpuCrater {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let tally = Tally::new(&self.ctx, format!("the craters' corrections of {n} geometries"), n as u64);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tpm kuehrt"),
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -131,17 +134,22 @@ impl GpuCrater {
                 wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: input.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: out.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: tally.buffer().as_entire_binding() },
             ],
         });
         let (gx, gy, _) = Context::dispatch_2d(n as u64);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm kuehrt") });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm kuehrt"), timestamp_writes: None });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, Some(&bind), &[]);
-            pass.dispatch_workgroups(gx, gy, 1);
-        }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.until_finished(&[&tally], "the craters' corrections", || {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm kuehrt") });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm kuehrt"), timestamp_writes: None });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, Some(&bind), &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+            self.ctx.submit(encoder.finish());
+            tally.given();
+            Ok(())
+        })?;
         self.ctx.read_f32(&out, &readback, n as u64)
     }
 

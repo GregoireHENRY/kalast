@@ -26,12 +26,16 @@ struct Params {
 @group(0) @binding(1) var<storage, read> temps: array<f32>;
 @group(0) @binding(2) var<storage, read> tables: array<f32>;
 @group(0) @binding(3) var<storage, read_write> radiance: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(4) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
-@compute @workgroup_size(64)
-fn band_radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn band_radiance_counted(gid: vec3<u32>) -> bool {
     let idx = gid.y * params.stride_x + gid.x;
     if (idx >= params.n_facets * params.n_bands) {
-        return;
+        return false;
     }
     let facet = idx / params.n_bands;
     let band = idx % params.n_bands;
@@ -49,4 +53,20 @@ fn band_radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let frac = x - floor(x);
     let base = band * params.n_table + i;
     radiance[idx] = mix(tables[base], tables[base + 1u], frac);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn band_radiance(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (band_radiance_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

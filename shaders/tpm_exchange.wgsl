@@ -39,6 +39,11 @@ struct Params {
 @group(0) @binding(7) var<storage, read_write> after: array<f32>;
 // Two a facet: what it absorbs of each (W/m2).
 @group(0) @binding(8) var<storage, read_write> absorbed: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(9) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 fn sources(f: u32) -> vec2<f32> {
     let t = given[2u * f + 1u];
@@ -57,36 +62,81 @@ fn arriving(f: u32) -> vec2<f32> {
     return sum;
 }
 
-@compute @workgroup_size(64)
-fn source(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn source_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * params.stride + gid.x;
     if (f >= params.n_facets) {
-        return;
+        return false;
     }
     let s = sources(f);
     after[2u * f] = s.x;
     after[2u * f + 1u] = s.y;
+    return true;
 }
 
 @compute @workgroup_size(64)
-fn bounce(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn source(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (source_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
+}
+
+fn bounce_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * params.stride + gid.x;
     if (f >= params.n_facets) {
-        return;
+        return false;
     }
     let s = sources(f);
     let e = arriving(f);
     after[2u * f] = s.x + props[2u * f] * e.x;
     after[2u * f + 1u] = s.y + (1.0 - props[2u * f + 1u]) * e.y;
+    return true;
 }
 
 @compute @workgroup_size(64)
-fn absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bounce(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (bounce_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
+}
+
+fn absorb_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * params.stride + gid.x;
     if (f >= params.n_facets) {
-        return;
+        return false;
     }
     let e = arriving(f);
     absorbed[2u * f] = (1.0 - props[2u * f]) * e.x;
     absorbed[2u * f + 1u] = props[2u * f + 1u] * e.y;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn absorb(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (absorb_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

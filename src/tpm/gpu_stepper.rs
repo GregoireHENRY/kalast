@@ -16,6 +16,11 @@
 //! ground's properties as given, before anything is sent; with laws that
 //! change the ground with temperature the limit is the script's to keep
 //! (`stability_maxdt_between`).
+//!
+//! Every thread of every pass counts itself (`gpu::Tally`), and every
+//! readback on the context checks the counts: a step cut short by the system
+//! is an error at the next readback, and at every one after until `upload`
+//! gives the columns anew, rather than temperatures one step behind.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -27,7 +32,7 @@ use wgpu::util::DeviceExt;
 use super::core::{GroundView, Laws, Newton, Thermal};
 use super::stepper::{Rkc, Scheme};
 use crate::Float;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 
 /// `Params` of `shaders/tpm_stepper.wgsl`, field for field.
 #[repr(C)]
@@ -208,6 +213,8 @@ pub struct GpuStepper {
     normals: wgpu::Buffer,
     lit: wgpu::Buffer,
     readback: wgpu::Buffer,
+    /// The threads of the steps and of the sunlight that ran to their end.
+    tally: Tally,
     have_geometry: bool,
     dispatch: (u32, u32),
     stride: u32,
@@ -344,6 +351,7 @@ impl GpuStepper {
                 storage(6, false),
                 storage(7, false),
                 storage(8, false),
+                storage(9, false),
             ],
         });
         let sun_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -356,10 +364,12 @@ impl GpuStepper {
                 storage(4, true),
                 storage(5, false),
                 storage(6, false),
+                storage(7, false),
             ],
         });
-        let binds = Self::bind(device, &layout, &params_buf, size, &t, &rest, &flux, &props, &facet_props, &work);
-        let sun_bind = Self::bind_sun(device, &sun_layout, &sun, &positions, &normals, &lit, &facet_props, &flux, &incident);
+        let tally = Tally::by_thread(&ctx, format!("the thermal model's steps of {facets} columns"), facets as u64);
+        let binds = Self::bind(device, &layout, &params_buf, size, &t, &rest, &flux, &props, &facet_props, &work, tally.buffer());
+        let sun_bind = Self::bind_sun(device, &sun_layout, &sun, &positions, &normals, &lit, &facet_props, &flux, &incident, tally.buffer());
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tpm stepper"),
@@ -438,6 +448,7 @@ impl GpuStepper {
             normals,
             lit,
             readback,
+            tally,
             have_geometry: false,
             dispatch: (gx, gy),
             stride,
@@ -463,6 +474,7 @@ impl GpuStepper {
         props: &wgpu::Buffer,
         facet_props: &wgpu::Buffer,
         work: &[wgpu::Buffer; 3],
+        tally: &wgpu::Buffer,
     ) -> [wgpu::BindGroup; 3] {
         // Each stage reads the two before it and writes the third: the
         // stage after reads what this one wrote as the one before it.
@@ -483,6 +495,7 @@ impl GpuStepper {
                     whole(6, &work[a]),
                     whole(7, &work[b]),
                     whole(8, &work[c]),
+                    whole(9, tally),
                 ],
             })
         };
@@ -500,11 +513,21 @@ impl GpuStepper {
         facet_props: &wgpu::Buffer,
         flux: &wgpu::Buffer,
         incident: &wgpu::Buffer,
+        tally: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tpm stepper sun"),
             layout,
-            entries: &[whole(0, sun), whole(1, positions), whole(2, normals), whole(3, lit), whole(4, facet_props), whole(5, flux), whole(6, incident)],
+            entries: &[
+                whole(0, sun),
+                whole(1, positions),
+                whole(2, normals),
+                whole(3, lit),
+                whole(4, facet_props),
+                whole(5, flux),
+                whole(6, incident),
+                whole(7, tally),
+            ],
         })
     }
 
@@ -531,8 +554,8 @@ impl GpuStepper {
         self.props = stored("tpm stepper props", &up.props);
         self.facet_props = stored("tpm stepper facet props", &up.facet_props);
         let size = std::mem::size_of::<Params>() as u64;
-        self.binds = Self::bind(device, &self.layout, &self.params_buf, size, &self.t, &self.rest, &self.flux, &self.props, &self.facet_props, &self.work);
-        self.sun_bind = Self::bind_sun(device, &self.sun_layout, &self.sun, &self.positions, &self.normals, &self.lit, &self.facet_props, &self.flux, &self.incident);
+        self.binds = Self::bind(device, &self.layout, &self.params_buf, size, &self.t, &self.rest, &self.flux, &self.props, &self.facet_props, &self.work, self.tally.buffer());
+        self.sun_bind = Self::bind_sun(device, &self.sun_layout, &self.sun, &self.positions, &self.normals, &self.lit, &self.facet_props, &self.flux, &self.incident, self.tally.buffer());
         self.base.node_stride = up.node_stride;
         self.base.facet_stride = up.facet_stride;
         self.base.capacity_law = up.laws.heat_capacity.is_some() as u32;
@@ -569,6 +592,8 @@ impl GpuStepper {
         }
         self.ctx.queue.write_buffer(&self.t, 0, bytemuck::cast_slice(&flat));
         self.reset();
+        // The columns given anew: what was counted before, and a step found short, no longer bear on them.
+        self.tally.clear();
         Ok(())
     }
 
@@ -764,7 +789,10 @@ impl GpuStepper {
                 pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
             }
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        for _ in 0..calls.len() + insolate as usize {
+            self.tally.given();
+        }
         if self.scheme == Scheme::Bdf2 {
             self.before = Some(dt);
         }
@@ -853,7 +881,8 @@ impl GpuStepper {
             pass.set_bind_group(0, Some(&self.sun_bind), &[]);
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        self.tally.given();
         self.incident_current = true;
         Ok(())
     }

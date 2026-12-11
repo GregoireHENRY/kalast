@@ -8,6 +8,9 @@
 //! (`sim.request_thermal_image`): from a stepper's temperatures to the image nothing crosses to the host.
 //!
 //! `shaders/tpm_kuehrt.wgsl`'s second entry, `observed`, with `gpu_roughness`'s parameters.
+//!
+//! Its pass counts its threads (`gpu::Tally`), checked at every readback on the context: `compute` is given again
+//! until it ran whole; a `run` for the thermal image cut short is an error at the next readback.
 
 use std::sync::Arc;
 
@@ -16,7 +19,7 @@ use wgpu::util::DeviceExt;
 
 use super::gpu_roughness::Params;
 use super::roughness::Crater;
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 
 pub struct GpuObserved {
     ctx: Arc<Context>,
@@ -29,6 +32,8 @@ pub struct GpuObserved {
     out: wgpu::Buffer,
     readback: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    /// The threads of the pass, a facet each, that ran to their end.
+    tally: Tally,
     facets: usize,
     bands: u32,
     band: u32,
@@ -98,8 +103,9 @@ impl GpuObserved {
             mapped_at_creation: false,
         });
         let thermal = radiance.out_buffer().clone();
-        let bind = Self::bound(device, &pipeline, &params, &normals, &out, &thermal, &lit, &reflectance);
-        Ok(Self { ctx, pipeline, params, normals, thermal, lit, reflectance, out, readback, bind, facets, bands: radiance.n_bands(), band, refl_stride: 0, lit_on: false })
+        let tally = Tally::new(&ctx, format!("the observed fluxes of {facets} facets"), facets as u64);
+        let bind = Self::bound(device, &pipeline, &params, &normals, &out, &thermal, &lit, &reflectance, &tally);
+        Ok(Self { ctx, pipeline, params, normals, thermal, lit, reflectance, out, readback, bind, tally, facets, bands: radiance.n_bands(), band, refl_stride: 0, lit_on: false })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -112,6 +118,7 @@ impl GpuObserved {
         thermal: &wgpu::Buffer,
         lit: &wgpu::Buffer,
         reflectance: &wgpu::Buffer,
+        tally: &Tally,
     ) -> wgpu::BindGroup {
         fn entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -119,7 +126,7 @@ impl GpuObserved {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tpm observed"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[entry(0, params), entry(1, normals), entry(2, out), entry(3, thermal), entry(4, lit), entry(5, reflectance)],
+            entries: &[entry(0, params), entry(1, normals), entry(2, out), entry(3, thermal), entry(4, lit), entry(5, reflectance), entry(6, tally.buffer())],
         })
     }
 
@@ -138,7 +145,7 @@ impl GpuObserved {
             contents: bytemuck::cast_slice(lit),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        self.bind = Self::bound(device, &self.pipeline, &self.params, &self.normals, &self.out, &self.thermal, &self.lit, &self.reflectance);
+        self.bind = Self::bound(device, &self.pipeline, &self.params, &self.normals, &self.out, &self.thermal, &self.lit, &self.reflectance, &self.tally);
         self.lit_on = true;
         Ok(())
     }
@@ -153,7 +160,7 @@ impl GpuObserved {
             bail!("the stepper has {} facets, this {}", stepper.dim().1, self.facets);
         }
         self.lit = stepper.lit_buffer().clone();
-        self.bind = Self::bound(&self.ctx.device, &self.pipeline, &self.params, &self.normals, &self.out, &self.thermal, &self.lit, &self.reflectance);
+        self.bind = Self::bound(&self.ctx.device, &self.pipeline, &self.params, &self.normals, &self.out, &self.thermal, &self.lit, &self.reflectance, &self.tally);
         self.lit_on = true;
         Ok(())
     }
@@ -217,13 +224,14 @@ impl GpuObserved {
             pass.set_bind_group(0, Some(&self.bind), &[]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        self.tally.given();
         Ok(())
     }
 
-    /// `run`, read back: one value a facet (W/m2/sr).
+    /// `run`, read back: one value a facet (W/m2/sr), the pass given again until every facet's thread ran.
     pub fn compute(&self, sun: [f32; 3], det: [f32; 3], crater: Option<&Crater>, irradiance: f32, bounds: (f32, f32)) -> Result<Vec<f32>> {
-        self.run(sun, det, crater, irradiance, bounds)?;
+        self.ctx.until_finished(&[&self.tally], "the observed fluxes", || self.run(sun, det, crater, irradiance, bounds))?;
         self.ctx.read_f32(&self.out, &self.readback, self.facets as u64)
     }
 

@@ -68,11 +68,11 @@ struct Params {
 // Six a facet: its two latitudes, its two steps, and the table's azimuth below each look.
 @group(0) @binding(14) var<storage, read> which: array<u32>;
 @group(0) @binding(15) var<storage, read_write> seen: array<f32>;
-// How many threads of the passes since it was cleared ran to their end, by blocks of 1024 threads. The host reads
-// it back to tell a pass that finished from one the system cut short: macOS aborts the work of a process that
-// keeps the GPU from the screen, the threads it had not reached write nothing, and no error reaches the program.
-// A thread counts itself after its store; were one stopped between the two, its count would be short, never long.
-@group(0) @binding(16) var<storage, read_write> done: array<atomic<u32>>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(16) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 const PI: f32 = 3.14159265358979;
 
@@ -81,14 +81,29 @@ fn normal_of(k: u32) -> vec3<f32> {
 }
 
 // The surfaces as the stepper leaves them, kept as step `p.step`: one thread a triangle of a latitude.
-@compute @workgroup_size(64)
-fn keep(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn keep_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     if (i >= p.count) {
-        return;
+        return false;
     }
     let n = p.n_elements;
     kept[((i / n) * p.steps + p.step) * n + i % n] = temperatures[i * p.layers];
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn keep(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (keep_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // The band's table read between two entries, held at its ends: `radiance::Band::radiance`.
@@ -120,24 +135,37 @@ fn emitted(t: f32) -> f32 {
 
 // What each triangle of a latitude emits at each kept step, where the bounces start: one thread a triangle of a
 // step, `base` the latitude's first surface in `kept`.
-@compute @workgroup_size(64)
-fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn emit_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     if (i >= p.count) {
-        return;
+        return false;
     }
     let b = emitted(kept[p.base + i]);
     sources[i] = b;
     y[i] = b;
-    atomicAdd(&done[i >> 10u], 1u);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn emit(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (emit_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // `y = x0 + (1 - e) V x`: a bounce more of what each triangle reflects of the others', a step's relief at a time.
-@compute @workgroup_size(64)
-fn bounce(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bounce_counted(gid: vec3<u32>) -> bool {
     let i = gid.y * p.stride + gid.x;
     if (i >= p.count) {
-        return;
+        return false;
     }
     let k = i % p.n_elements;
     let row = i - k;
@@ -146,7 +174,22 @@ fn bounce(@builtin(global_invocation_id) gid: vec3<u32>) {
         s = s + factor[q] * x[row + index[q]];
     }
     y[i] = sources[i] + p.reflect * s;
-    atomicAdd(&done[i >> 10u], 1u);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn bounce(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (bounce_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 // What the relief of latitude `l` shows toward `d` (its reference's frame) at its steps `ma` and `mb`, per unit
@@ -193,11 +236,10 @@ fn look(l: u32, ma: u32, mb: u32, d: vec3<f32>, flat_len: f32, m: u32, t: f32) -
 
 // What each facet sends toward the observer per unit of its area, `ReliefProfiles::radiance`: one thread a facet,
 // its relief read between its two nearest latitudes, each between its two nearest steps.
-@compute @workgroup_size(64)
-fn radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn radiance_counted(gid: vec3<u32>) -> bool {
     let f = p.base + gid.y * p.stride + gid.x;
     if (f >= p.count) {
-        return;
+        return false;
     }
     let b = 12u * f;
     let w = 6u * f;
@@ -214,5 +256,20 @@ fn radiance(@builtin(global_invocation_id) gid: vec3<u32>) {
         v = (1.0 - tl) * v + tl * ((1.0 - tm) * s1.x + tm * s1.y);
     }
     seen[f] = v;
-    atomicAdd(&done[(f - p.base) >> 10u], 1u);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn radiance(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (radiance_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }

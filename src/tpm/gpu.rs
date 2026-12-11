@@ -19,7 +19,7 @@
 //! agree exactly. The difference is measured rather than assumed; see
 //! `examples/analytical/tpm_gpu_vs_cpu.py`.
 
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -72,6 +72,8 @@ pub struct GpuTpm {
     dispatch_conduction: (u32, u32),
     /// Which of `t` currently holds the live state.
     front: usize,
+    /// The threads of the steps that ran to their end (`gpu::Tally`), checked at every readback on the context.
+    tally: Tally,
 }
 
 impl GpuTpm {
@@ -229,8 +231,12 @@ impl GpuTpm {
                 entry(8, true),
                 entry(9, true),
                 entry(10, true),
+                entry(11, false),
             ],
         });
+        // The threads that ran to their end, of every pass: the conduction's a node each, the surface's and the
+        // sunlight's a facet each, the first `n_facets` of the same counts.
+        let tally = Tally::new(&ctx, format!("the thermal model's steps of {n_facets} columns"), n_total);
 
         let make_bind = |a: &wgpu::Buffer, b: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -281,6 +287,10 @@ impl GpuTpm {
                         binding: 10,
                         resource: lit.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: tally.buffer().as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -322,6 +332,7 @@ impl GpuTpm {
             dispatch_surface: (sx, sy),
             dispatch_conduction: (cx, cy),
             front: 0,
+            tally,
             ctx,
         })
     }
@@ -358,6 +369,8 @@ impl GpuTpm {
         }
         self.ctx.queue
             .write_buffer(&self.t[self.front], 0, bytemuck::cast_slice(state));
+        // The state given anew: what the steps counted before no longer bears on it.
+        self.tally.clear();
         Ok(())
     }
 
@@ -475,7 +488,12 @@ impl GpuTpm {
                 1,
             );
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        let facets = self.n_facets as u64;
+        for _ in 0..1 + insolate as usize {
+            self.tally.given_range(0, facets);
+        }
+        self.tally.given();
         self.front ^= 1;
     }
 

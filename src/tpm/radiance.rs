@@ -15,7 +15,7 @@
 //! each and `compute` picks by the TPM's current front, so no bind group is
 //! created per call.
 
-use crate::gpu::Context;
+use crate::gpu::{Context, Tally};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -272,6 +272,8 @@ pub struct GpuRadiance {
     #[allow(dead_code)]
     own_params: wgpu::Buffer,
     own_bind: wgpu::BindGroup,
+    /// The threads of the pass, a facet and band each, that ran to their end.
+    tally: Tally,
     /// One bind group per TPM state buffer, or none if none is bound.
     tpm_binds: Option<[wgpu::BindGroup; 2]>,
     n_facets: u32,
@@ -383,8 +385,10 @@ impl GpuRadiance {
                 entry(1, true),
                 entry(2, true),
                 entry(3, false),
+                entry(4, false),
             ],
         });
+        let tally = Tally::new(&ctx, format!("the band radiance of {n_facets} facets"), n_facets as u64 * n_bands as u64);
 
         let own_params = mk_params(1);
         let own_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -406,6 +410,10 @@ impl GpuRadiance {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: tally.buffer().as_entire_binding(),
                 },
             ],
         });
@@ -434,6 +442,7 @@ impl GpuRadiance {
             own_temps,
             own_params,
             own_bind,
+            tally,
             tpm_binds: None,
             n_facets,
             n_bands,
@@ -507,6 +516,10 @@ impl GpuRadiance {
                         binding: 3,
                         resource: self.out.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.tally.buffer().as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -550,6 +563,7 @@ impl GpuRadiance {
                 wgpu::BindGroupEntry { binding: 1, resource: stepper.temperatures_buffer().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.tables.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.out.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.tally.buffer().as_entire_binding() },
             ],
         });
         self.tpm_binds = Some([bind.clone(), bind]);
@@ -595,7 +609,8 @@ impl GpuRadiance {
             pass.set_bind_group(0, Some(bind), &[]);
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.submit(encoder.finish());
+        self.tally.given();
     }
 
     /// The device and queue it runs on.
@@ -603,27 +618,12 @@ impl GpuRadiance {
         &self.ctx
     }
 
+    /// `run`, read back, the pass given again until every thread of it ran (`gpu::Tally`).
     pub fn compute(&self, front: usize) -> anyhow::Result<Vec<f32>> {
-        let bind = match &self.tpm_binds {
-            Some(b) => &b[front & 1],
-            None => &self.own_bind,
-        };
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("radiance"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("radiance"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, Some(bind), &[]);
-            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
-        }
-        self.ctx.queue.submit([encoder.finish()]);
+        self.ctx.until_finished(&[&self.tally], "the band radiance", || {
+            self.run(front);
+            Ok(())
+        })?;
         let n_out = (self.n_facets as u64) * (self.n_bands as u64);
         self.ctx.read_f32(&self.out, &self.readback, n_out)
     }

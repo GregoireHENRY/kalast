@@ -67,14 +67,18 @@ struct Sun {
 // Lit fraction per facet, 1 where fully lit. Left at 1 for a spin-up, which
 // has no shadowing.
 @group(0) @binding(10) var<storage, read> lit: array<f32>;
+// The threads that ran to their end, a count a block of 1024 (`gpu::Tally`), counted by workgroup: each thread that
+// ran to its end adds itself to `tally_here`, and the workgroup's first adds the workgroup's count after a barrier,
+// so that a pass the system cut short is told by its count.
+@group(0) @binding(11) var<storage, read_write> tally: array<atomic<u32>>;
+var<workgroup> tally_here: atomic<u32>;
 
 /// Absorbed direct sunlight per facet -- the source term of the radiative
 /// surface boundary, `S (1-A) cos(i) lit / d^2`.
-@compute @workgroup_size(64)
-fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn insolation_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * params.stride_surface + gid.x;
     if (f >= params.n_facets) {
-        return;
+        return false;
     }
     let i = f * 3u;
     let p = vec3<f32>(positions[i], positions[i + 1u], positions[i + 2u]);
@@ -85,6 +89,22 @@ fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cosi = max(dot(n, v / d), 0.0);
     let r = d / sun.au;
     flux[f] = sun.absorbed_at_1au * cosi * lit[f] / (r * r);
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn insolation(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (insolation_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 /// Solve `F - se T^4 + k (-3T + 4T1 - T2) / (2 dz) = 0` for the surface node.
@@ -92,11 +112,10 @@ fn insolation(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// One thread per facet: each reads only its own three shallowest nodes, so
 /// there is no sharing and no race. Writes in place, exactly as the CPU path
 /// does before conduction runs.
-@compute @workgroup_size(64)
-fn surface(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn surface_counted(gid: vec3<u32>) -> bool {
     let f = gid.y * params.stride_surface + gid.x;
     if (f >= params.n_facets) {
-        return;
+        return false;
     }
     let base = f * params.n_nodes;
     var t = t_in[base];
@@ -115,6 +134,22 @@ fn surface(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     t_in[base] = t;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (surface_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
 
 /// Advance every interior node one explicit step, `t_in` -> `t_out`.
@@ -123,12 +158,11 @@ fn surface(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// would let a thread read a value another thread had already advanced. The
 /// CPU path gets this for free, since numpy evaluates the whole right-hand
 /// side before assigning.
-@compute @workgroup_size(64)
-fn conduction(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn conduction_counted(gid: vec3<u32>) -> bool {
     let idx = gid.y * params.stride_conduction + gid.x;
     let total = params.n_facets * params.n_nodes;
     if (idx >= total) {
-        return;
+        return false;
     }
     let node = idx % params.n_nodes;
     let last = params.n_nodes - 1u;
@@ -136,7 +170,7 @@ fn conduction(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Surface node is set by `surface`, and carried across untouched.
     if (node == 0u) {
         t_out[idx] = t_in[idx];
-        return;
+        return true;
     }
 
     // The base node is held at zero gradient: it copies the node above it
@@ -155,4 +189,20 @@ fn conduction(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = n - 1u;
     t_out[idx] = t_mid + diffusivity[n]
         * (coef_lo[c] * (t_lo - t_mid) + coef_hi[c] * (t_hi - t_mid)) + rise;
+    return true;
+}
+
+@compute @workgroup_size(64)
+fn conduction(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) tally_li: u32,
+        @builtin(workgroup_id) tally_wid: vec3<u32>, @builtin(num_workgroups) tally_nwg: vec3<u32>) {
+    if (conduction_counted(gid)) {
+        atomicAdd(&tally_here, 1u);
+    }
+    workgroupBarrier();
+    if (tally_li == 0u) {
+        let ran = atomicLoad(&tally_here);
+        if (ran > 0u) {
+            atomicAdd(&tally[(tally_wid.y * tally_nwg.x + tally_wid.x) >> 4u], ran);
+        }
+    }
 }
