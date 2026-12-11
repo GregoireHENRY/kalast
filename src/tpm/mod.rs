@@ -18,5 +18,6 @@ pub mod gpu_stepper;
 pub mod gpu_exchange;
 pub mod gpu_craters;
 pub mod gpu_relief;
+pub mod gpu_relief_profiles;
 pub mod gpu_roughness;
 pub mod gpu_observe;

@@ -81,9 +81,9 @@ impl Default for Crater {
 
 const SIGMA: f64 = 5.67e-8;
 /// `2 h c^2`, for radiance per unit wavelength.
-const C1: f64 = 1.191e-16;
+pub(crate) const C1: f64 = 1.191e-16;
 /// `h c / k_B`, metre-kelvin.
-const C2: f64 = 1.438769e-2;
+pub(crate) const C2: f64 = 1.438769e-2;
 
 /// Planck radiance, W / m2 / m / sr. Zero where the exponent would overflow,
 /// which is the same cut the MATLAB makes at `C2 / (lambda T) >= 100`.

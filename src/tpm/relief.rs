@@ -1400,7 +1400,7 @@ const KEPT_BYTES: usize = 1 << 31;
 
 impl Emission<'_> {
     /// What tells one emission from another: its kind, and its wavelength's or its band's table's bits.
-    fn key(&self) -> (u8, u64) {
+    pub(crate) fn key(&self) -> (u8, u64) {
         match self {
             Emission::Total => (0, 0),
             Emission::Wavelength(w) => (1, w.to_bits()),
@@ -1624,7 +1624,7 @@ pub(crate) mod py {
     use super::{Bounces, Emission, Physics, Spread, Thermal, ViewMethod};
     use crate::Float;
 
-    fn as_direction(v: &Bound<'_, PyAny>, name: &str) -> PyResult<[f64; 3]> {
+    pub(crate) fn as_direction(v: &Bound<'_, PyAny>, name: &str) -> PyResult<[f64; 3]> {
         v.extract::<[f64; 3]>().map_err(|_| pyo3::exceptions::PyTypeError::new_err(format!("{name} must be three numbers, a direction")))
     }
 
@@ -1655,7 +1655,7 @@ pub(crate) mod py {
     }
 
     /// `physics` by name, `"kalast"` or `"senshu"`, with what `thermal`, `scattered` and `reflected` change.
-    fn physics_of(physics: &str, thermal: Option<&str>, scattered: Option<bool>, reflected: Option<bool>) -> PyResult<Physics> {
+    pub(crate) fn physics_of(physics: &str, thermal: Option<&str>, scattered: Option<bool>, reflected: Option<bool>) -> PyResult<Physics> {
         let mut p = match physics {
             "kalast" => Physics::KALAST,
             "senshu" => Physics::SENSHU,
@@ -1687,7 +1687,7 @@ pub(crate) mod py {
     }
 
     /// What an observer measures: a `radiance.Band`, one wavelength (m), or over all of them.
-    fn with_emission<R>(wavelength: Option<f64>, band: Option<&Bound<'_, PyAny>>, run: impl FnOnce(Emission<'_>) -> PyResult<R>) -> PyResult<R> {
+    pub(crate) fn with_emission<R>(wavelength: Option<f64>, band: Option<&Bound<'_, PyAny>>, run: impl FnOnce(Emission<'_>) -> PyResult<R>) -> PyResult<R> {
         match (wavelength, band.filter(|b| !b.is_none())) {
             (Some(_), Some(_)) => Err(pyo3::exceptions::PyValueError::new_err("a wavelength or a band, not both")),
             (Some(w), None) => run(Emission::Wavelength(w)),

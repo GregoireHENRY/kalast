@@ -265,6 +265,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     gpu.add_class::<tpm::gpu::GpuExchange>()?;
     gpu.add_class::<tpm::gpu::GpuCraterColumns>()?;
     gpu.add_class::<tpm::gpu::GpuReliefColumns>()?;
+    gpu.add_class::<tpm::gpu::GpuReliefProfiles>()?;
     gpu.add_class::<tpm::gpu::GpuCrater>()?;
     gpu.add_class::<tpm::gpu::GpuRadiance>()?;
     gpu.add_class::<tpm::gpu::GpuObserved>()?;

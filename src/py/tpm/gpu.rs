@@ -661,6 +661,142 @@ impl GpuReliefColumns {
     }
 }
 
+/// TPM2's relief on the GPU (Shimaki et al. 2020): the twin of `kalast.tpm.roughness.ReliefProfiles`, the same
+/// arguments and the same results to a float's rounding, and `context`.
+///
+/// ```python
+/// profiles = GpuReliefProfiles(relief, latitudes_deg, prop, suns, flux, period, rotations=10, layers=100, dz=dz,
+///                              physics="senshu", context=GpuContext())
+/// seen = profiles.radiance(normals, sun, observer, band=band)     # per unit area, (facets,)
+/// ```
+///
+/// The relief is stepped at each latitude on the GPU and the last turn stays there. `radiance` makes the radiance
+/// of each triangle at each latitude and step on its first call with an emission and keeps it for the next with
+/// the same, then sums each facet's relief on the GPU. `temperatures` can also be given: the CPU's profiles, or
+/// ones kept from before, for their images on the GPU.
+#[pyo3::pyclass(unsendable, name = "GpuReliefProfiles", module = "kalast._rs.tpm.gpu")]
+pub struct GpuReliefProfiles {
+    pub(crate) inner: crate::tpm::gpu_relief_profiles::GpuReliefProfiles,
+}
+
+#[pyo3::pymethods]
+impl GpuReliefProfiles {
+    #[new]
+    #[pyo3(signature = (relief, latitudes_deg, prop, suns, flux, period, rotations=10, layers=100, dz=0.001, scheme="crank-nicolson", physics="kalast", thermal=None, scattered=None, reflected=None, t0=200.0, context=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        relief: PyRef<'_, crate::tpm::relief::py::Relief>,
+        latitudes_deg: Vec<f64>,
+        prop: &Bound<'_, PyAny>,
+        suns: &Bound<'_, PyAny>,
+        flux: f64,
+        period: f64,
+        rotations: usize,
+        layers: usize,
+        dz: crate::Float,
+        scheme: &str,
+        physics: &str,
+        thermal: Option<&str>,
+        scattered: Option<bool>,
+        reflected: Option<bool>,
+        t0: crate::Float,
+        context: Option<GpuContext>,
+    ) -> PyResult<Self> {
+        let value_error = crate::tpm::core::py::value_error;
+        let physics = crate::tpm::relief::py::physics_of(physics, thermal, scattered, reflected)?;
+        let suns = crate::tpm::craters::py::rows_of(suns, "suns")?;
+        let lats: Vec<f64> = latitudes_deg.iter().map(|v| v.to_radians()).collect();
+        let scheme = crate::tpm::stepper::Scheme::named(scheme, 0).map_err(value_error)?;
+        let material = crate::tpm::core::py::body(prop)?.inner.borrow().clone();
+        let relief = relief.inner.clone();
+        let ctx = match context {
+            Some(c) => c.inner,
+            None => crate::gpu::Context::new().map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+        };
+        // `ReliefProfiles`' stepper's Newton, so that the two take the same steps.
+        let newton = crate::tpm::core::Newton::default();
+        py.detach(|| crate::tpm::gpu_relief_profiles::GpuReliefProfiles::run(ctx, relief, physics, &lats, &material, &suns, flux, period, rotations, layers, dz, scheme, newton, t0))
+            .map(|inner| Self { inner })
+            .map_err(value_error)
+    }
+
+    /// The latitudes (degrees).
+    #[getter]
+    fn latitudes_deg(&self) -> Vec<f64> {
+        self.inner.latitudes().iter().map(|v| v.to_degrees()).collect()
+    }
+
+    /// Steps kept, a turn.
+    #[getter]
+    fn steps(&self) -> usize {
+        self.inner.steps()
+    }
+
+    /// Triangles a relief.
+    #[getter]
+    fn elements(&self) -> usize {
+        self.inner.elements()
+    }
+
+    /// Passes run again because the GPU had not finished them: 0 as a rule. macOS can cut short a pass of a process
+    /// that keeps the GPU from the screen; each pass's threads are counted, and a pass that fell short is run again.
+    #[getter]
+    fn redone(&self) -> usize {
+        self.inner.redone()
+    }
+
+    /// The triangles' surfaces through the last turn (K), `(latitudes, steps, triangles)`. Blocks on a readback.
+    #[getter]
+    fn temperatures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray3<crate::Float>>> {
+        let shape = (self.inner.latitudes().len(), self.inner.steps(), self.inner.elements());
+        let t = self.inner.temperatures().map_err(gpu_failed)?;
+        Ok(ndarray::Array3::from_shape_vec(shape, t).expect("a value a triangle, step and latitude").into_pyarray(py))
+    }
+
+    /// The surfaces the images read, `(latitudes, steps, triangles)`, in place of the ones stepped.
+    #[setter]
+    fn set_temperatures(&mut self, t: numpy::PyArrayLike3<'_, crate::Float, numpy::AllowTypeChange>) -> PyResult<()> {
+        let shape = (self.inner.latitudes().len(), self.inner.steps(), self.inner.elements());
+        let t = t.as_array();
+        if t.dim() != shape {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!("temperatures of shape {:?} for {:?}, latitudes by steps by triangles", t.dim(), shape)));
+        }
+        let flat: Vec<crate::Float> = t.iter().copied().collect();
+        self.inner.set_temperatures(&flat).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each facet of normal `normals` (the body's frame) sends toward `observer` per unit of its area,
+    /// `(facets,)`, the Sun in the direction `sun` (the body's frame): the relief of its normal's latitude at its
+    /// normal's local time. `observer` one direction, or one a facet `(facets, 3)` for an observer near the body.
+    /// At `wavelength` (m), in a `radiance.Band` (`band`), or over all wavelengths. Blocks on a readback.
+    #[pyo3(signature = (normals, sun, observer, wavelength=None, band=None))]
+    fn radiance<'py>(
+        &self,
+        py: Python<'py>,
+        normals: &Bound<'py, PyAny>,
+        sun: &Bound<'py, PyAny>,
+        observer: &Bound<'py, PyAny>,
+        wavelength: Option<f64>,
+        band: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, numpy::PyArray1<crate::Float>>> {
+        use crate::tpm::relief::py::{as_direction, with_emission};
+        let rows_of = crate::tpm::craters::py::rows_of;
+        let normals = rows_of(normals, "normals")?;
+        let sun = as_direction(sun, "sun")?;
+        let observers = match as_direction(observer, "observer") {
+            Ok(o) => vec![o],
+            Err(_) => rows_of(observer, "observer")?,
+        };
+        let out = with_emission(wavelength, band, |emission| self.inner.radiance(&normals, sun, &observers, emission).map_err(crate::tpm::core::py::value_error))?;
+        Ok(out.into_pyarray(py))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("GpuReliefProfiles({} latitudes, {} steps a turn, {} triangles a relief)", self.inner.latitudes().len(), self.inner.steps(), self.inner.elements())
+    }
+}
+
 /// Kuehrt's roughness correction on the GPU: the twin of `kalast.tpm.roughness.Crater`, the same quadrature.
 ///
 /// ```python

@@ -55,7 +55,7 @@ fn whole(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 }
 
 /// Bounces that leave a radiosity of reflectance `c` within `1e-7` of its sum to every order.
-fn rounds_for(c: f64) -> usize {
+pub(crate) fn rounds_for(c: f64) -> usize {
     if !(c > 0.0) {
         return 0;
     }
