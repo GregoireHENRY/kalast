@@ -87,7 +87,7 @@
 //! shape then takes the profile of the latitude of its normal at the local time of its normal: what TPM2 does,
 //! and as cheap, but without the shadows the body casts on the facet or its own history.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -509,7 +509,9 @@ impl Relief {
     }
 
     /// Whether the direction `d` (unit, in the relief's frame: `z` up) is above the horizon of point `q`, read
-    /// from the table between two azimuths.
+    /// from the table between two azimuths. What `lit_into` does for every point of a direction at once: kept as
+    /// what the tests hold it to.
+    #[cfg(test)]
     fn above(&self, q: usize, d: [f64; 3]) -> bool {
         let up = d[2];
         if !(up > 0.0) {
@@ -532,12 +534,31 @@ impl Relief {
     /// relief, 0 where the triangle faces away, into `out`: from the horizons' table.
     pub fn lit_into(&self, d: [f64; 3], out: &mut [f64]) {
         let s = self.samples;
+        // Where `d` falls in the horizons' table is the same for every point: found once for the direction.
+        let up = d[2];
+        let flat = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let a = self.azimuths;
+        let x = d[1].atan2(d[0]).rem_euclid(2.0 * PI) / (2.0 * PI) * a as f64;
+        let m = (x.floor() as usize).min(a - 1);
+        let t = x - m as f64;
+        let m1 = (m + 1) % a;
         for (k, o) in out.iter_mut().enumerate() {
             if !(dot(self.triangles[k].normal, d) > 0.0) {
                 *o = 0.0;
                 continue;
             }
-            let seen = (k * s..(k + 1) * s).filter(|&q| self.above(q, d)).count();
+            let seen = if !(up > 0.0) {
+                0
+            } else if flat < 1e-12 {
+                s
+            } else {
+                (k * s..(k + 1) * s)
+                    .filter(|&q| {
+                        let h = (1.0 - t) * self.horizon[q * a + m] as f64 + t * self.horizon[q * a + m1] as f64;
+                        up > h * flat
+                    })
+                    .count()
+            };
             *o = seen as f64 / s as f64;
         }
     }
@@ -1242,6 +1263,26 @@ impl ReliefColumns {
         if covered > 0.0 { mu_e * sent / covered } else { 0.0 }
     }
 
+    /// `shown` of two sets of radiances from the same direction, the relief looked at once: what
+    /// `ReliefProfiles` reads at a facet's two nearest steps.
+    fn shown_two(&self, local: [f64; 3], l0: &[f64], l1: &[f64]) -> (f64, f64) {
+        let r = &*self.relief;
+        let mu_e = local[2];
+        if !(mu_e > 0.0) {
+            return (0.0, 0.0);
+        }
+        let mut seen = vec![0.0; r.len()];
+        r.lit_into(local, &mut seen);
+        let (mut sent0, mut sent1, mut covered) = (0.0, 0.0, 0.0);
+        for (k, t) in r.triangles.iter().enumerate() {
+            let a = t.area * dot(t.normal, local).max(0.0) * seen[k];
+            sent0 += a * l0[k];
+            sent1 += a * l1[k];
+            covered += a;
+        }
+        if covered > 0.0 { (mu_e * sent0 / covered, mu_e * sent1 / covered) } else { (0.0, 0.0) }
+    }
+
     /// The radiance each triangle sends, `L_k`: `e B(T_k)`, plus what it reflects of the others' as far as
     /// `physics` follows it.
     fn radiances(&self, t: &[f64], e: f64, emission: &Emission<'_>) -> Vec<f64> {
@@ -1341,6 +1382,31 @@ pub struct ReliefProfiles {
     /// The triangles' surfaces through the last turn: `latitude, step, triangle`.
     temperatures: Vec<Float>,
     emissivity: f64,
+    /// The triangles' radiances at the latitudes and steps that `radiance` has read, for the emission it was last
+    /// asked: they do not depend on the Sun, the observer or the facet, and with the thermal radiation followed
+    /// between the triangles each is a radiosity to solve.
+    kept: Arc<Mutex<Option<Kept>>>,
+}
+
+/// The radiances `ReliefProfiles` keeps: the emission they are of, and one set a latitude and step read so far.
+#[derive(Debug)]
+struct Kept {
+    emission: (u8, u64),
+    radiances: Vec<Option<Arc<[f64]>>>,
+}
+
+/// Above this, the radiances are made again at each call rather than kept between calls (bytes).
+const KEPT_BYTES: usize = 1 << 31;
+
+impl Emission<'_> {
+    /// What tells one emission from another: its kind, and its wavelength's or its band's table's bits.
+    fn key(&self) -> (u8, u64) {
+        match self {
+            Emission::Total => (0, 0),
+            Emission::Wavelength(w) => (1, w.to_bits()),
+            Emission::Band(b) => (2, b.fingerprint()),
+        }
+    }
 }
 
 impl ReliefProfiles {
@@ -1401,7 +1467,16 @@ impl ReliefProfiles {
         }
         // One turn in `steps` steps, whatever way the body spins.
         dhour = dhour.signum() * 2.0 * PI / steps as f64;
-        Ok(Self { columns, latitudes: latitudes.to_vec(), suns: suns.to_vec(), hour0, dhour, temperatures: kept, emissivity: prop.emissivity as f64 })
+        Ok(Self {
+            columns,
+            latitudes: latitudes.to_vec(),
+            suns: suns.to_vec(),
+            hour0,
+            dhour,
+            temperatures: kept,
+            emissivity: prop.emissivity as f64,
+            kept: Arc::new(Mutex::new(None)),
+        })
     }
 
     pub fn latitudes(&self) -> &[f64] {
@@ -1421,12 +1496,39 @@ impl ReliefProfiles {
         &self.temperatures
     }
 
-    /// What the relief at latitude `l`, kept step `m`, sends toward `local` (its facet's frame), per unit area.
-    fn shown_at(&self, l: usize, m: usize, local: [f64; 3], emission: &Emission<'_>) -> f64 {
+    /// The triangles' radiances at latitude `l`, kept step `m`.
+    fn radiances_at(&self, l: usize, m: usize, emission: &Emission<'_>) -> Vec<f64> {
         let n = self.elements();
         let start = (l * self.steps() + m) * n;
         let t: Vec<f64> = self.temperatures[start..start + n].iter().map(|&v| v as f64).collect();
-        self.columns.shown(local, &self.columns.radiances(&t, self.emissivity, emission))
+        self.columns.radiances(&t, self.emissivity, emission)
+    }
+
+    /// What the relief at latitude `l`, kept step `m`, sends toward `local` (its facet's frame), per unit area:
+    /// one facet's reading alone, which the tests hold `radiance` to.
+    #[cfg(test)]
+    fn shown_at(&self, l: usize, m: usize, local: [f64; 3], emission: &Emission<'_>) -> f64 {
+        self.columns.shown(local, &self.radiances_at(l, m, emission))
+    }
+
+    /// The radiances of the latitudes and steps marked in `needed` (`latitude * steps + step`), each made once:
+    /// those `radiance` made before for the same emission are taken as they are.
+    fn radiances_of(&self, needed: &[bool], emission: &Emission<'_>) -> Vec<Option<Arc<[f64]>>> {
+        let steps = self.steps();
+        let key = emission.key();
+        let mut have: Vec<Option<Arc<[f64]>>> = match &*self.kept.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(k) if k.emission == key && k.radiances.len() == needed.len() => k.radiances.clone(),
+            _ => vec![None; needed.len()],
+        };
+        let todo: Vec<usize> = (0..needed.len()).filter(|&i| needed[i] && have[i].is_none()).collect();
+        let made: Vec<Arc<[f64]>> = each(todo.len(), |j| Arc::from(self.radiances_at(todo[j] / steps, todo[j] % steps, emission)));
+        for (i, r) in todo.iter().zip(made) {
+            have[*i] = Some(r);
+        }
+        if needed.len() * self.elements() * std::mem::size_of::<f64>() <= KEPT_BYTES {
+            *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(Kept { emission: key, radiances: have.clone() });
+        }
+        have
     }
 
     /// What each facet of normal `normals` (the body's frame, spin about `z`) sends toward `observers` per unit of
@@ -1447,8 +1549,22 @@ impl ReliefProfiles {
         let steps = self.steps();
         let lats = &self.latitudes;
         let frames: Vec<[[f64; 3]; 3]> = self.columns.frames().to_vec();
-        let out = each(normals.len(), |f| {
-            let Some(nrm) = unit(normals[f]) else { return 0.0 };
+        // Where each facet reads: its two nearest steps, its two nearest latitudes, and its observer.
+        struct Reading {
+            m0: usize,
+            m1: usize,
+            tm: f64,
+            l0: usize,
+            l1: usize,
+            tl: f64,
+            o: [f64; 3],
+        }
+        let local = |l: usize, o: [f64; 3]| {
+            let fr = &frames[l];
+            [dot(fr[0], o), dot(fr[1], o), dot(fr[2], o)]
+        };
+        let readings: Vec<Option<Reading>> = each(normals.len(), |f| {
+            let nrm = unit(normals[f])?;
             let beta = nrm[2].clamp(-1.0, 1.0).asin();
             let lambda = nrm[1].atan2(nrm[0]);
             // The Sun's hour angle from the facet's meridian, found among the kept steps of the reference's.
@@ -1465,13 +1581,31 @@ impl ReliefProfiles {
                 None => (lats.len() - 1, lats.len() - 1, 0.0),
                 Some(i) => (i - 1, i, (beta - lats[i - 1]) / (lats[i] - lats[i - 1])),
             };
-            let at = |l: usize, m: usize| {
-                let fr = &frames[l];
-                let local = [dot(fr[0], o), dot(fr[1], o), dot(fr[2], o)];
-                self.shown_at(l, m, local, &emission)
+            Some(Reading { m0, m1, tm, l0, l1, tl, o })
+        });
+        // The radiances of a latitude at a step are the same for every facet that reads them: each made once.
+        let mut needed = vec![false; lats.len() * steps];
+        for r in readings.iter().flatten() {
+            for l in [r.l0, r.l1] {
+                if local(l, r.o)[2] > 0.0 {
+                    needed[l * steps + r.m0] = true;
+                    needed[l * steps + r.m1] = true;
+                }
+            }
+        }
+        let radiances = self.radiances_of(&needed, &emission);
+        let out = each(normals.len(), |f| {
+            let Some(r) = &readings[f] else { return 0.0 };
+            let row = |l: usize| {
+                let local = local(l, r.o);
+                if !(local[2] > 0.0) {
+                    return 0.0;
+                }
+                let (a, b) = (radiances[l * steps + r.m0].as_ref(), radiances[l * steps + r.m1].as_ref());
+                let (v0, v1) = self.columns.shown_two(local, a.expect("marked above"), b.expect("marked above"));
+                (1.0 - r.tm) * v0 + r.tm * v1
             };
-            let row = |l: usize| (1.0 - tm) * at(l, m0) + tm * at(l, m1);
-            let v = if l0 == l1 { row(l0) } else { (1.0 - tl) * row(l0) + tl * row(l1) };
+            let v = if r.l0 == r.l1 { row(r.l0) } else { (1.0 - r.tl) * row(r.l0) + r.tl * row(r.l1) };
             v as Float
         });
         Ok(out)
@@ -2387,5 +2521,95 @@ mod tests {
         let want = p.shown_at(1, 25, local, &Emission::Wavelength(10e-6));
         assert!((got - want).abs() <= 1e-6 * want.abs(), "{got} for {want}");
         assert!(want > 0.0);
+    }
+
+    #[test]
+    fn the_horizons_table_read_once_for_a_direction_is_each_points_reading() {
+        let r = Relief::senshu(Senshu { divisions: 1, ..Default::default() }, true, 4, 180).unwrap();
+        let mut ways = directions(200, -20.0, 89.9);
+        ways.extend([[0.0, 0.0, 1.0], [1e-13, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 1e-9], [0.6, 0.0, 0.8], [-0.6, 0.0, 0.8]]);
+        let s = r.samples();
+        let mut got = vec![0.0; r.len()];
+        for d in ways {
+            r.lit_into(d, &mut got);
+            for (k, g) in got.iter().enumerate() {
+                let want = if dot(r.triangles()[k].normal, d) > 0.0 { (k * s..(k + 1) * s).filter(|&q| r.above(q, d)).count() as f64 / s as f64 } else { 0.0 };
+                assert_eq!(g.to_bits(), want.to_bits(), "triangle {k} toward {d:?}");
+            }
+        }
+    }
+
+    /// `ReliefProfiles::radiance` as it was written first: each facet alone, its four readings made for it.
+    fn each_facet_alone(p: &ReliefProfiles, normals: &[[f64; 3]], sun: [f64; 3], observers: &[[f64; 3]], emission: &Emission<'_>) -> Vec<Float> {
+        let sun = unit(sun).unwrap();
+        let steps = p.steps();
+        let lats = p.latitudes();
+        normals
+            .iter()
+            .enumerate()
+            .map(|(f, normal)| {
+                let Some(nrm) = unit(*normal) else { return 0.0 };
+                let beta = nrm[2].clamp(-1.0, 1.0).asin();
+                let lambda = nrm[1].atan2(nrm[0]);
+                let h = sun[1].atan2(sun[0]) - lambda;
+                let x = ((h - p.hour0) / p.dhour).rem_euclid(steps as f64);
+                let m0 = (x.floor() as usize).min(steps - 1);
+                let (m1, tm) = ((m0 + 1) % steps, x - m0 as f64);
+                let observer = unit(if observers.len() == 1 { observers[0] } else { observers[f] }).unwrap();
+                let (c, s) = (lambda.cos(), lambda.sin());
+                let o = [c * observer[0] + s * observer[1], -s * observer[0] + c * observer[1], observer[2]];
+                let (l0, l1, tl) = match lats.iter().position(|&b| b >= beta) {
+                    Some(0) => (0, 0, 0.0),
+                    None => (lats.len() - 1, lats.len() - 1, 0.0),
+                    Some(i) => (i - 1, i, (beta - lats[i - 1]) / (lats[i] - lats[i - 1])),
+                };
+                let at = |l: usize, m: usize| {
+                    let fr = &p.columns.frames()[l];
+                    p.shown_at(l, m, [dot(fr[0], o), dot(fr[1], o), dot(fr[2], o)], emission)
+                };
+                let row = |l: usize| (1.0 - tm) * at(l, m0) + tm * at(l, m1);
+                (if l0 == l1 { row(l0) } else { (1.0 - tl) * row(l0) + tl * row(l1) }) as Float
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_radiances_made_once_are_each_facets_own() {
+        for physics in [Physics::KALAST, Physics::SENSHU] {
+            let mut r = Relief::senshu(Senshu { divisions: 1, ..Default::default() }, true, 4, 180).unwrap();
+            r.compute_views(ViewMethod::Rays { rays: 64 }).unwrap();
+            let steps = 48;
+            let suns: Vec<[f64; 3]> = (0..steps)
+                .map(|m| {
+                    let h = -2.0 * PI * m as f64 / steps as f64;
+                    [0.97 * h.cos(), 0.97 * h.sin(), -0.2431]
+                })
+                .collect();
+            let prop = material(0.1, 0.9);
+            let mut stepper = super::super::stepper::Stepper::new(super::super::stepper::Scheme::CrankNicolson);
+            let lats = [-1.2, -0.5, 0.0, 0.5, 1.2];
+            let p = ReliefProfiles::run(Arc::new(r), physics, &lats, &prop, &suns, 1000.0, 6.0 * 3600.0, 2, 12, 0.005, &mut stepper, 200.0).unwrap();
+            // Facets all round the body, the poles and beyond the latitudes run among them; one that has no normal.
+            let mut normals = directions(300, -89.0, 89.0);
+            normals.extend([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+            let near: Vec<[f64; 3]> = normals.iter().enumerate().map(|(f, n)| [2.0 + n[0] + 0.01 * f as f64, -1.0 + n[1], 0.7 + n[2]]).collect();
+            let band = super::super::radiance::Band::new(&[8e-6, 10e-6, 12e-6], &[0.5, 1.0, 0.5], 0.9, 30.0, 500.0, 2000).unwrap();
+            let asked: [(Emission<'_>, [f64; 3], &[[f64; 3]]); 6] = [
+                (Emission::Wavelength(10e-6), suns[7], &[[0.6, 0.2, 0.77]]),
+                (Emission::Wavelength(10e-6), [0.3, -0.9, 0.1], &near),
+                (Emission::Band(&band), suns[30], &near),
+                (Emission::Band(&band), [-0.5, 0.5, 0.2], &[[-0.1, -0.7, 0.3]]),
+                (Emission::Total, suns[3], &near),
+                (Emission::Wavelength(10e-6), suns[7], &[[0.6, 0.2, 0.77]]),
+            ];
+            for (emission, sun, observers) in asked {
+                let got = p.radiance(&normals, sun, observers, emission).unwrap();
+                let want = each_facet_alone(&p, &normals, sun, observers, &emission);
+                assert!(got.iter().any(|v| *v > 0.0));
+                for (f, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(g.to_bits(), w.to_bits(), "facet {f}: {g} for {w}");
+                }
+            }
+        }
     }
 }

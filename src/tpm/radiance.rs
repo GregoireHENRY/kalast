@@ -93,6 +93,17 @@ impl Band {
     }
 
     /// The radiance at `t` (K) from the table, held at its ends outside it, as on the GPU.
+    /// What tells this band's table from another's: the bits of its range and of its values, folded (FNV-1a).
+    pub(crate) fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for v in [self.t_min, self.t_max].iter().chain(self.table.iter()) {
+            for b in v.to_bits().to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
     pub fn radiance(&self, t: f64) -> f64 {
         let n = self.table.len();
         let x = ((t - self.t_min) / (self.t_max - self.t_min) * (n - 1) as f64).clamp(0.0, (n - 1) as f64 - 1e-9);
