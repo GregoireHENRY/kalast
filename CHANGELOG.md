@@ -11,7 +11,7 @@ released, and the gate refuses the tag until it has.
 
 ## Unreleased
 
-- `roughness.ReliefProfiles.radiance` is 10 to 40 times faster, with the same values to the bit: the radiances of a latitude at a step are made once, and kept for the next calls with the same wavelength or band, and the relief is looked at once for a facet's two nearest steps.
+- `roughness.ReliefProfiles.radiance` is 6 to 50 times faster, with the same values to the bit: the radiances of a latitude at a step are made once, and kept for the next calls with the same wavelength or band (the calls that gain the most), and the relief is looked at once for a facet's two nearest steps.
 - kalast has a DOI on Zenodo, 10.5281/zenodo.24840634 for all its versions, each release its own: the README gives the reference and a BibTeX entry to cite it.
 - `core.Stepper`'s explicit scheme runs on every thread for many columns (16,384 or more), as the implicit schemes do, with the same results to the bit: the surface's balance, the conduction and the heat flow at the base, as also `flux_bc`, `solar_bc`, `heat_conduction` with a `Ground` and `bottom_flux`. It ran on one core: a step of a million columns of the Moon's ground takes 35 ms on ten threads where it took 140.
 - `sim.gpu_timings()` and the HUD's `{gpu_facet_shadow}` time the passes that give each facet its lit fraction for the thermal model (`facet_shadow`: the maps' or the rays' facet pass, as `sim.shadows_into` and `sim.facet_shadow` use them). They were not timed, so no figure counted them.
