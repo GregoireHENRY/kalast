@@ -72,13 +72,14 @@ fn cs_facets(@builtin(global_invocation_id) id: vec3<u32>) {
     // The facet as a flat plate, as the thermophysical model has it.
     let n = normalize(normal);
     let centre = (a + b + c) / 3.0;
+    let side = max(max(length(b - a), length(c - a)), length(c - b));
     // Guided, one ray a point where the maps see no penumbra can be: all of
     // the disc or, in the umbra, none of it.
     let samples = select(q.samples, 1u, q.guided != 0u && guide[f] == 0u);
     var lit = 0.0;
     for (var k = 0u; k < 4u; k++) {
         let p = select(select(select(centre, c, k == 2u), b, k == 1u), a, k == 0u);
-        lit += ray_sun_seen(p, n, q.sun, q.sun_radius, samples, q.probe, ray_turn(4u * f + k));
+        lit += ray_sun_seen(p, n, ray_lift(p, q.mat[3].xyz, side), q.sun, q.sun_radius, samples, q.probe, ray_turn(4u * f + k));
     }
     out[f] = 1.0 - lit / 4.0;
 }

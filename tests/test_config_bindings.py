@@ -31,7 +31,7 @@ EXEMPT: dict[str, set[str]] = {}
 
 
 def fields(struct: str) -> list[str]:
-    src = CONFIG.read_text()
+    src = CONFIG.read_text(encoding="utf-8")
     m = re.search(r"pub struct %s \{(.*?)\n\}" % struct, src, re.S)
     assert m, f"{struct} not found in {CONFIG}"
     return re.findall(r"^\s*pub (\w+): ", m.group(1), re.M)
@@ -39,7 +39,7 @@ def fields(struct: str) -> list[str]:
 
 def groups() -> list[tuple[str, str]]:
     """`(field, RustType)` for every sub-struct of `Config`, in order."""
-    src = CONFIG.read_text()
+    src = CONFIG.read_text(encoding="utf-8")
     m = re.search(r"pub struct Config \{(.*?)\n\}", src, re.S)
     assert m
     return re.findall(r"^\s*pub (\w+): ([A-Za-z_]+),", m.group(1), re.M)

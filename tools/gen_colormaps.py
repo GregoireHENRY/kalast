@@ -62,7 +62,7 @@ def notices() -> str:
     """matplotlib's license, and the sections of its bundled components the
     colormaps come from, as its own LICENSE gives them."""
     dist = next(pathlib.Path(matplotlib.__file__).parent.parent.glob(f"matplotlib-{matplotlib.__version__}.dist-info"))
-    text = (dist / "LICENSE").read_text()
+    text = (dist / "LICENSE").read_text(encoding="utf-8")
     lines = text.splitlines()
     starts = [i for i, l in enumerate(lines) if l.startswith("Name: ")]
     head = "\n".join(lines[: starts[0]]).rstrip() if starts else text
@@ -89,7 +89,7 @@ def notices() -> str:
 def main() -> int:
     entries = tables()
     TABLES.write_bytes(encode(entries))
-    NOTICES.write_text(notices())
+    NOTICES.write_text(notices(), encoding="utf-8")
     listed = sum(1 for _, alias, _ in entries if not alias)
     print(f"wrote {TABLES.relative_to(ROOT)}: {len(entries)} colormaps, {listed} listed, from matplotlib {matplotlib.__version__}")
     print(f"wrote {NOTICES.relative_to(ROOT)}")

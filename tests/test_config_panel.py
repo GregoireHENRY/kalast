@@ -17,7 +17,7 @@ PANEL = ROOT / "src/app/gui/config_panel.rs"
 
 
 def fields(struct: str) -> list[str]:
-    src = CONFIG.read_text()
+    src = CONFIG.read_text(encoding="utf-8")
     m = re.search(r"pub struct %s \{(.*?)\n\}" % struct, src, re.S)
     assert m, f"{struct} not found in {CONFIG}"
     return re.findall(r"^\s*pub (\w+): ", m.group(1), re.M)
@@ -41,8 +41,8 @@ def test_every_field_has_a_widget() -> None:
     expects `a.<field>`. A field may opt out with `/// :skip:`, which is
     deliberate and visible in the Rust source; anything else must appear.
     """
-    src = CONFIG.read_text()
-    panel = PANEL.read_text()
+    src = CONFIG.read_text(encoding="utf-8")
+    panel = PANEL.read_text(encoding="utf-8")
 
     def skipped(struct: str, name: str) -> bool:
         # The whole doc block, not just the line above `pub`: `:skip:` is

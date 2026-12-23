@@ -49,6 +49,8 @@ pub struct RayTracing {
     /// Each body's matrix as the top level has it, for the per-facet query
     /// to place the body's corners where its rays see them.
     mats: Vec<crate::Mat4>,
+    /// The longest side of each body's facets, in its mesh's own frame.
+    sides: Vec<f32>,
     facets_layout: wgpu::BindGroupLayout,
     facets_pipeline: wgpu::ComputePipeline,
     /// Bound for the guide when there is none.
@@ -81,6 +83,15 @@ struct Geometry {
     /// when a law or the colours change, which a script may do at any frame.
     colours: Vec<[f32; 3]>,
     written: Vec<[f32; 4]>,
+}
+
+/// The longest side of any facet.
+fn longest_side(positions: &[[f32; 3]], indices: &[u32]) -> f32 {
+    let square = |a: u32, b: u32| {
+        let (a, b) = (glam::Vec3::from(positions[a as usize]), glam::Vec3::from(positions[b as usize]));
+        a.distance_squared(b)
+    };
+    indices.chunks_exact(3).fold(0.0f32, |most, t| most.max(square(t[0], t[1])).max(square(t[1], t[2])).max(square(t[2], t[0]))).sqrt()
 }
 
 /// Each body's mean colour, its facets' (or vertices') alike.
@@ -266,6 +277,7 @@ impl RayTracing {
             epoch: None,
             tlas,
             mats: Vec::new(),
+            sides: Vec::new(),
             facets_layout,
             facets_pipeline,
             no_guide: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -368,6 +380,7 @@ impl RayTracing {
     /// Metal did not order the two within one (gfx-rs/wgpu #9215).
     fn build_bodies(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, simulation: &crate::app::simulation::Simulation) {
         self.blas.clear();
+        self.sides = vec![0.0; simulation.bodies.len()];
         let mut inputs = Vec::new();
         for body in &simulation.bodies {
             let Some(mesh) = body.mesh.as_ref() else {
@@ -385,6 +398,7 @@ impl RayTracing {
                 .map(|p| [p.x as f32, p.y as f32, p.z as f32])
                 .collect();
             let n_indices = (mesh.indices.len() / 3 * 3) as u32;
+            self.sides[self.blas.len()] = longest_side(&positions, &mesh.indices);
             let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("a body's vertices, for its acceleration structure"),
                 contents: bytemuck::cast_slice(&positions),
@@ -459,6 +473,17 @@ impl RayTracing {
         // as before compacting.
         queue.submit(None);
         let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    }
+
+    /// The longest side of `body`'s facets in the scene: what its rays start
+    /// off the surface by, with the point's coordinates (`ray_lift` in
+    /// `sun_rays.wgsl`).
+    pub fn facet_side(&self, body: usize) -> f32 {
+        let (Some(&side), Some(m)) = (self.sides.get(body), self.mats.get(body)) else {
+            return 0.0;
+        };
+        let stretch = [m.x_axis, m.y_axis, m.z_axis].iter().fold(0.0, |s: crate::Float, c| s.max(c.truncate().length()));
+        side * stretch as f32
     }
 
     /// `facet_shadows` drawn out over turns of the loop: the pass for `body`,
@@ -794,6 +819,16 @@ fn rows_3x4(m: &crate::Mat4) -> [f32; 12] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_longest_side_is_of_any_facet_and_any_of_its_sides() {
+        let p = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 12.0]];
+        assert_eq!(super::longest_side(&p, &[0, 1, 2]), 5.0);
+        for facet in [[0, 1, 3], [1, 3, 0], [3, 0, 1]] {
+            assert_eq!(super::longest_side(&p, &[&[0, 1, 2], &facet[..]].concat()), 153.0f32.sqrt());
+        }
+        assert_eq!(super::longest_side(&p, &[]), 0.0);
+    }
+
     /// Rows of the matrix, the translation in each row's last place.
     #[test]
     fn a_matrix_goes_in_by_rows() {

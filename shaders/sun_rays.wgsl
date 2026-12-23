@@ -33,23 +33,24 @@ fn ray_disc_sample(i: u32, n: u32, turn: f32) -> vec2<f32> {
     return r * vec2<f32>(cos(phi), sin(phi));
 }
 
-/// The ray's origin off the surface at `p`, facing `n`, by a few units in
-/// the last place of its coordinates: the surface it starts on is not hit
-/// again, and relief a millimetre high still is (Waechter & Binder, Ray
-/// Tracing Gems ch. 6). A fixed offset of 1 cm passed over bumps of 1-2 cm
-/// (`notes/2026-10-09_disc_gaps_hidden_relief/`).
-fn ray_origin(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let ulps = vec3<i32>(16.0 * n);
-    var o = p;
-    for (var k = 0; k < 3; k++) {
-        let step = select(ulps[k], -ulps[k], p[k] < 0.0);
-        o[k] = bitcast<f32>(bitcast<i32>(p[k]) + step);
-        // Near zero a unit in the last place is no distance at all.
-        if abs(p[k]) < 1.0 / 32.0 {
-            o[k] = p[k] + n[k] * (1.0 / 65536.0) * (1.0 / 32.0);
-        }
-    }
-    return o;
+/// How far off the surface a ray starts at `p`, on a body placed at `place`:
+/// 2^-19, two millionths, of the largest number that `p` and the test against
+/// its own facet are computed with. That is a coordinate of `p`, in the scene
+/// or from the body's place, or `reach`: the facet's longest side, or the way
+/// of the ray that found `p` where that is longer. So the facet is not hit
+/// again, and relief a millimetre or two high on a body 1 km across still is.
+/// The CPU's rays start as far off (`shadowing::lit_fractions_disc`).
+///
+/// 2^-19 is 16 to 32 units in that number's last place, four times what flat
+/// ground needs to have no black pixel on an RTX 5080 and an M1 Pro. Up to
+/// v0.5.17 it was 16 units of each coordinate by itself (Waechter & Binder,
+/// Ray Tracing Gems ch. 6): next to nothing at a height of 0 beside an x of
+/// 100, and most of such ground could come out black
+/// (`tests/test_rays_flat_ground.py`). A fixed 1 cm passed over bumps of
+/// 1-2 cm (`notes/2026-10-09_disc_gaps_hidden_relief/`).
+fn ray_lift(p: vec3<f32>, place: vec3<f32>, reach: f32) -> f32 {
+    let far = max(abs(p), abs(p - place));
+    return 1.9073486e-6 * max(max(far.x, far.y), max(far.z, reach));
 }
 
 /// Whether anything lies on the way from `origin` along `dir` for `len`.
@@ -148,8 +149,8 @@ fn ray_pixel_point(k: u32, n: u32) -> vec2<f32> {
 /// The share of the Sun's light a point `p` of a surface facing `n` sees:
 /// none when the surface faces away from the Sun's centre, as the shadow
 /// maps have it; one ray for a point Sun (`radius` 0 or `samples` 1),
-/// `samples` across its disc. The rays start off the surface toward `away`,
-/// its normal.
+/// `samples` across its disc. The rays start `lift` off the surface
+/// (`ray_lift`), along its normal.
 ///
 /// `probe` of them first, half on the rim and half inside: where they all
 /// agree the point is wholly lit or wholly hidden, as nearly every point is,
@@ -158,14 +159,14 @@ fn ray_pixel_point(k: u32, n: u32) -> vec2<f32> {
 /// light, as the samples are, they kept off the dim rim, and a penumbra's
 /// edge passed between them -- 4.8 % of the disc at the edge of a wall's
 /// shadow. 0 traces all of `samples`.
-fn ray_sun_seen(p: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, radius: f32, samples: u32, probe: u32, turn: f32) -> f32 {
+fn ray_sun_seen(p: vec3<f32>, n: vec3<f32>, lift: f32, sun: vec3<f32>, radius: f32, samples: u32, probe: u32, turn: f32) -> f32 {
     let to_sun = sun - p;
     let dist = length(to_sun);
     let d = to_sun / dist;
     if dot(n, d) <= 0.0 {
         return 0.0;
     }
-    let origin = ray_origin(p, n);
+    let origin = p + lift * n;
     if radius <= 0.0 || samples <= 1u {
         return select(1.0, 0.0, ray_blocked(origin, d, dist));
     }
@@ -243,14 +244,14 @@ fn ray_radical_inverse(i: u32, base: u32) -> f32 {
 /// independent estimates and their spread an honest error. Radius and angle
 /// both drawn anew each sample: a fixed spiral's radii, only turned, would
 /// leave its quadrature error in the mean however long it ran.
-fn ray_reference(p: vec3<f32>, n: vec3<f32>, sun: vec3<f32>, radius: f32, k: u32, pixel: vec2<u32>) -> f32 {
+fn ray_reference(p: vec3<f32>, n: vec3<f32>, lift: f32, sun: vec3<f32>, radius: f32, k: u32, pixel: vec2<u32>) -> f32 {
     let to_sun = sun - p;
     let dist = length(to_sun);
     let d = to_sun / dist;
     if dot(n, d) <= 0.0 {
         return 0.0;
     }
-    let origin = ray_origin(p, n);
+    let origin = p + lift * n;
     if radius <= 0.0 {
         return select(1.0, 0.0, ray_blocked(origin, d, dist));
     }

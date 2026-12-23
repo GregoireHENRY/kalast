@@ -946,6 +946,10 @@ pub struct InstanceInput {
     pub near_layer: u32,
     pub near_inner: f32,
     pub near_depth: f32,
+    /// The longest side of its facets in the scene, for the rays to start far
+    /// enough off them (`RayTracing::facet_side`); 0 without rays.
+    pub facet_side: f32,
+    _pad: [f32; 3],
     // instance color used in vertex if color mode is 1
     // pub color: Vec3,
 
@@ -1020,6 +1024,8 @@ impl Default for InstanceInput {
             near_layer: u32::MAX,
             near_inner: 0.0,
             near_depth: 0.0,
+            facet_side: 0.0,
+            _pad: [0.0; 3],
             // color: Vec3::new(1.0, 1.0, 1.0),
             // color_mode: 0,
         }
@@ -1089,6 +1095,12 @@ impl InstanceInput {
     pub fn with_near(mut self, near: Option<(usize, crate::Float, crate::Float)>) -> Self {
         (self.near_layer, self.near_inner, self.near_depth) =
             near.map_or((u32::MAX, 0.0, 0.0), |(layer, inner, depth)| (layer as u32, inner as f32, depth as f32));
+        self
+    }
+
+    /// The longest side of its facets in the scene.
+    pub fn with_facet_side(mut self, side: f32) -> Self {
+        self.facet_side = side;
         self
     }
 

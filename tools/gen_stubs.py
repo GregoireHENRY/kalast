@@ -207,7 +207,7 @@ def struct_field_docs(path: str, struct: str) -> dict:
     explanation sits on the struct they wrap -- 71 documented fields on
     `Config` against 15 on its accessors. Hover should show the good one.
     """
-    src = (ROOT / path).read_text()
+    src = (ROOT / path).read_text(encoding="utf-8")
     m = re.search(rf"pub struct {struct} \{{", src)
     if not m:
         return {}
@@ -793,7 +793,7 @@ def main() -> int:
     for rs, pyi in TARGETS.items():
         by_pyi.setdefault(pyi, []).append(rs)
     parsed = {
-        pyi: parse("\n".join((ROOT / rs).read_text() for rs in sources))
+        pyi: parse("\n".join((ROOT / rs).read_text(encoding="utf-8") for rs in sources))
         for pyi, sources in by_pyi.items()
     }
 
@@ -824,7 +824,7 @@ def main() -> int:
         text = render(classes, index, pyi.removesuffix(".pyi").replace("/", "."), module)
         path = ROOT / pyi
         if args.check:
-            if not path.exists() or path.read_text() != text:
+            if not path.exists() or path.read_text(encoding="utf-8") != text:
                 stale.append(pyi)
         else:
             # A stub that does not parse is worse than none: a checker
@@ -832,7 +832,7 @@ def main() -> int:
             import ast
 
             ast.parse(text)
-            path.write_text(text)
+            path.write_text(text, encoding="utf-8")
             print(f"wrote {pyi}")
     if stale:
         print("stale stubs (run tools/gen_stubs.py):", ", ".join(stale), file=sys.stderr)

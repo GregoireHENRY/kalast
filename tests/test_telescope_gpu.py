@@ -20,6 +20,7 @@ A background window; `res/ico5.obj`, no data paths, no network.
 import os
 import sys
 import tempfile
+import time
 
 import numpy
 
@@ -81,7 +82,8 @@ def main() -> int:
         def made(path, exposure, effects):
             sim.expose(path, exposure, target, rate, r, delta, stars, camera, band, sky, effects, "a test")
             app.step()
-            for _ in range(30):
+            end = time.time() + 10.0                 # by the clock: a quick card makes 30 steps before the file is written
+            while time.time() < end:
                 app.step()
                 if sim.exposures_pending == 0:
                     break

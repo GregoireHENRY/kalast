@@ -3777,7 +3777,8 @@ impl Window {
             .with_scattering(simulation.bodies[ii].scattering.as_ref())
             .with_atmosphere(simulation.bodies[ii].atmosphere.as_ref(), simulation.bodies[ii].diffuse_albedo())
             .with_horizon(self.meshes[1 + ii].horizon.as_ref())
-            .with_near(near_of.get(ii).copied().flatten());
+            .with_near(near_of.get(ii).copied().flatten())
+            .with_facet_side(self.raytrace.as_ref().map_or(0.0, |r| r.facet_side(ii)));
             self.meshes[1 + ii].update_instance_buffer(&self.queue, &instance);
 
             // The shadow stand-in has to follow the same transform, or its

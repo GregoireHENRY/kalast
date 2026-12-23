@@ -26,7 +26,8 @@ fn ray_pair(i: u32, b0: u32, b1: u32, key: u32) -> vec2<f32> {
         + vec2<f32>(ray_unit(key), ray_unit(key ^ 0x9e3779b9u)));
 }
 
-/// The I/F at `p`, facing `n` and seen along `v`, of the sunlight bounced
+/// The I/F at `p`, facing `n`, its rays starting `lift` off it (`ray_lift`),
+/// and seen along `v`, of the sunlight bounced
 /// `bounces` times off the surfaces on its way there, per unit of the colour
 /// at `p`, whose law is `law` with parameters `la` and `lb`; for reference
 /// sample `k` of `pixel` (`ray_reference`).
@@ -41,7 +42,7 @@ fn ray_pair(i: u32, b0: u32, b1: u32, key: u32) -> vec2<f32> {
 /// I/F over the cosine of the light's incidence: the colour itself for a
 /// Lambert surface. A ray that leaves for space brings nothing: there is no
 /// sky.
-fn ray_bounced(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, law: u32, la: vec4<f32>, lb: vec4<f32>, sun: vec3<f32>, radius: f32, k: u32, pixel: vec2<u32>, bounces: u32) -> vec3<f32> {
+fn ray_bounced(p: vec3<f32>, n: vec3<f32>, lift: f32, v: vec3<f32>, law: u32, la: vec4<f32>, lb: vec4<f32>, sun: vec3<f32>, radius: f32, k: u32, pixel: vec2<u32>, bounces: u32) -> vec3<f32> {
     let replica = k % 4u;
     let i = k / 4u + 1u;
     let base_key = (pixel.x * 73856093u) ^ (pixel.y * 19349663u) ^ (replica * 83492791u);
@@ -49,6 +50,7 @@ fn ray_bounced(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, law: u32, la: vec4<f32>
     // camera, then back along the path -- and how that surface reflects.
     var at = p;
     var normal = n;
+    var off = lift;
     var out = v;
     var here_law = law;
     var here_a = la;
@@ -75,7 +77,7 @@ fn ray_bounced(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, law: u32, la: vec4<f32>
         let mu_in = dot(normal, dir);
         let alpha = acos(clamp(dot(dir, out), -1.0, 1.0));
         carried *= here_colour * law_factor(here_law, here_a, here_b, mu_in, dot(normal, out), alpha) / max(mu_in, 1.0e-6);
-        let origin = ray_origin(at, normal);
+        let origin = at + off * normal;
         rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xffu, 0.0, 1.0e30, origin, dir));
         rayQueryProceed(&rq);
         let hit = rayQueryGetCommittedIntersection(&rq);
@@ -93,6 +95,9 @@ fn ray_bounced(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, law: u32, la: vec4<f32>
             nq = -nq;
         }
         let q = origin + dir * hit.t;
+        let to_world = mat3x3<f32>(hit.object_to_world[0], hit.object_to_world[1], hit.object_to_world[2]);
+        let longest = max(max(length(to_world * e1), length(to_world * e2)), length(to_world * (e2 - e1)));
+        off = ray_lift(q, hit.object_to_world[3], max(longest, hit.t));
         let surface = ray_surface[3u * body];
         here_law = u32(surface.w);
         here_a = ray_surface[3u * body + 1u];
@@ -109,7 +114,7 @@ fn ray_bounced(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, law: u32, la: vec4<f32>
             let s1 = normalize(cross(to_sun, sside));
             let s2 = cross(to_sun, s1);
             let disc = select(rs * vec2<f32>(cos(sphi), sin(sphi)), vec2<f32>(0.0), radius <= 0.0);
-            if !ray_to_disc(ray_origin(q, nq), sun, radius, s1, s2, disc) {
+            if !ray_to_disc(q + off * nq, sun, radius, s1, s2, disc) {
                 let back = acos(clamp(dot(to_sun, -dir), -1.0, 1.0));
                 light += carried * here_colour * law_factor(here_law, here_a, here_b, mu, dot(nq, -dir), back);
             }

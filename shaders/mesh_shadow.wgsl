@@ -240,6 +240,8 @@ struct Body {
     near_layer: u32,
     near_inner: f32,
     near_depth: f32,
+    // The longest side of its facets in the scene, for the rays (`ray_lift`).
+    facet_side: f32,
 };
 @group(2) @binding(2) var<storage, read> body: Body;
 
@@ -2165,6 +2167,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
             // from eight of the surface's pixels in front: a level of detail's //@rt
             // cut is within about two of the full mesh. //@rt
             let p = ray_seen_point(eye_for(in.world_pos), in.world_pos, 8.0 * in.pixel); //@rt
+            let lift = ray_lift(p, body.mat[3].xyz, max(body.facet_side, 8.0 * in.pixel)); //@rt
             // A reference image's sample, plus one, in the low 24 bits; its //@rt
             // bounces in the top eight. //@rt
             let frame = globals.ray_frame & 0xffffffu; //@rt
@@ -2172,7 +2175,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
                 if frame > 0u { //@rt
                     // One ray, to the disc's point this sample of the progressive //@rt
                     // sum stands for (`ray_reference`). //@rt
-                    shadow = ray_reference(p, in.world_normal, view.light.pos, view.light.sun_radius, frame - 1u, vec2<u32>(in.frag.xy)); //@rt
+                    shadow = ray_reference(p, in.world_normal, lift, view.light.pos, view.light.sun_radius, frame - 1u, vec2<u32>(in.frag.xy)); //@rt
                 } else { //@rt
                     // Guided (`shadows.ray_guide`): across the disc only where //@rt
                     // the maps see a penumbra can be, one ray elsewhere. A body //@rt
@@ -2183,7 +2186,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
                     } //@rt
                     let points = view.light.ray_points; //@rt
                     if points <= 1u { //@rt
-                        shadow = ray_sun_seen(p, in.world_normal, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key)); //@rt
+                        shadow = ray_sun_seen(p, in.world_normal, lift, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key)); //@rt
                     } else { //@rt
                         // Over the pixel (`shadows.ray_points`): from the //@rt
                         // surface under each of its points, found as the //@rt
@@ -2200,7 +2203,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
                             let o = ray_pixel_point(k, 4u); //@rt
                             let q = ray_seen_hit(eye_for(in.world_pos + o.x * in.dpx + o.y * in.dpy), in.world_pos + o.x * in.dpx + o.y * in.dpy, 8.0 * in.pixel); //@rt
                             if q.w > 0.0 { //@rt
-                                let share = ray_sun_seen(q.xyz, in.world_normal, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key + k)); //@rt
+                                let share = ray_sun_seen(q.xyz, in.world_normal, lift, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key + k)); //@rt
                                 seen += share; //@rt
                                 found += 1u; //@rt
                                 least = min(least, share); //@rt
@@ -2212,7 +2215,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
                                 let o = ray_pixel_point(k, points); //@rt
                                 let q = ray_seen_hit(eye_for(in.world_pos + o.x * in.dpx + o.y * in.dpy), in.world_pos + o.x * in.dpx + o.y * in.dpy, 8.0 * in.pixel); //@rt
                                 if q.w > 0.0 { //@rt
-                                    seen += ray_sun_seen(q.xyz, in.world_normal, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key + 4u + k)); //@rt
+                                    seen += ray_sun_seen(q.xyz, in.world_normal, lift, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key + 4u + k)); //@rt
                                     found += 1u; //@rt
                                 } //@rt
                             } //@rt
@@ -2220,7 +2223,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
                         if found > 0u { //@rt
                             shadow = seen / f32(found); //@rt
                         } else { //@rt
-                            shadow = ray_sun_seen(p, in.world_normal, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key)); //@rt
+                            shadow = ray_sun_seen(p, in.world_normal, lift, view.light.pos, view.light.sun_radius, samples, view.light.ray_probe, ray_turn(key)); //@rt
                         } //@rt
                     } //@rt
                 } //@rt
@@ -2229,7 +2232,7 @@ fn fs_shaded(in: Surface) -> vec4<f32> {
             // crater's floor in its own shadow is lit by its walls. //@rt
             if frame > 0u && (globals.ray_frame >> 24u) > 0u { //@rt
                 let lp = body.law_params; //@rt
-                bounced = ray_bounced(p, in.world_normal, view_dir_at(in.world_pos), body.law, //@rt
+                bounced = ray_bounced(p, in.world_normal, lift, view_dir_at(in.world_pos), body.law, //@rt
                     vec4<f32>(lp[0], lp[1], lp[2], lp[3]), vec4<f32>(lp[4], lp[5], lp[6], lp[7]), //@rt
                     view.light.pos, view.light.sun_radius, frame - 1u, vec2<u32>(in.frag.xy), globals.ray_frame >> 24u); //@rt
             } //@rt

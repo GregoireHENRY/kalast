@@ -35,7 +35,7 @@ def test_the_tables_are_regenerated():
     assert (ROOT / "res" / "colormaps.bin").read_bytes() == gen.encode(gen.tables()), (
         "res/colormaps.bin is stale: run tools/gen_colormaps.py"
     )
-    assert (ROOT / "res" / "LICENSE-colormaps").read_text() == gen.notices(), (
+    assert (ROOT / "res" / "LICENSE-colormaps").read_text(encoding="utf-8") == gen.notices(), (
         "res/LICENSE-colormaps is stale: run tools/gen_colormaps.py"
     )
 

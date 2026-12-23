@@ -46,7 +46,7 @@ def test_every_stub_is_valid_python():
             # compile(), not ast.parse(): parsing accepts duplicate argument
             # names, which is exactly what a bug in the generator produced --
             # `def load_mesh(self, object: str, object: list)`.
-            compile(pyi.read_text(), str(pyi), "exec")
+            compile(pyi.read_text(encoding="utf-8"), str(pyi), "exec")
         except SyntaxError as e:
             raise AssertionError(f"{pyi.relative_to(ROOT)}: {e}") from e
 
@@ -61,7 +61,7 @@ def test_every_annotation_resolves():
                  "tuple", "dict", "numpy", "Any"}
     problems = []
     for pyi in sorted((ROOT / "kalast").rglob("*.pyi")):
-        tree = ast.parse(pyi.read_text())
+        tree = ast.parse(pyi.read_text(encoding="utf-8"))
         known = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
         known |= {a.name for n in tree.body if isinstance(n, ast.ImportFrom)
                   for a in n.names}
@@ -88,7 +88,7 @@ def _stub_members(pyi: str, cls: str) -> set[str]:
     as inventing an attribute. A visibility rule applied to one side of an
     equality is a bug in the equality.
     """
-    tree = ast.parse((ROOT / pyi).read_text())
+    tree = ast.parse((ROOT / pyi).read_text(encoding="utf-8"))
     for n in tree.body:
         if isinstance(n, ast.ClassDef) and n.name == cls:
             return {
@@ -414,7 +414,7 @@ def test_every_generated_stub_class_is_covered():
     missing = [
         f"{pyi}: {n.name}"
         for pyi in sorted(set(gen_stubs.TARGETS.values()))
-        for n in ast.parse((ROOT / pyi).read_text()).body
+        for n in ast.parse((ROOT / pyi).read_text(encoding="utf-8")).body
         if isinstance(n, ast.ClassDef) and (pyi, n.name) not in known
     ]
     assert not missing, (
