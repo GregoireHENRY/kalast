@@ -2216,9 +2216,11 @@ A body is pushed by what **escapes** it. What a facet sends to another facet of 
 the two ends of one line, which cancel in the force and in the torque alike. So each facet recoils by
 `-W a v / c`, with `v` its escape vector, `(1/pi) int cos(theta) w dOmega` over the directions in which
 it does not see its own body: `(2/3) n` for a facet open to the sky, 0 inside a closed cavity. `v` is
-found by `directions` rays from each of four points on the facet, in cosine-weighted pairs about the
-normal, so that an open facet gets `(2/3) n` exactly; `directions=0` takes every facet as open, which
-is right for a convex body. Between two bodies, `factors` give what one sends the other, along the
+found by `directions` rays from each of four points on the facet, spread evenly over the sky in pairs
+about the normal, each with its share of the light, so that an open facet gets `(2/3) n` exactly;
+`directions=0` takes every facet as open, which is right for a convex body. A YORP torque nearly cancels
+over the body, so it needs more rays than a force: on two asteroids' shapes 64 gave it within 3 %, 1024
+within 0.3 %. Between two bodies, `factors` give what one sends the other, along the
 line between the facets' centres; the factors within a body are not used. Emission and scattering are
 taken as Lambertian. The sunlight that arrives is left out: absorbed, it has no secular effect.
 
@@ -2247,7 +2249,9 @@ Measured (`cargo test --lib tpm::forces`): a plate open to the sky recoils by `(
 1e-12; a sphere sending out `W0 max(cos s, 0)` is pushed by `(4 pi / 9) R^2 W0 / c` within 3e-3 at
 20,480 facets; a closed box looking inward, every facet sending out its own amount, is pushed by
 exactly nothing; the bottom of a hemispherical bowl escapes by `(2/3)(1 - cos^3 45) n` within 3 %;
-a cube's and a sphere's volume and inertia are theirs.
+a cube's and a sphere's volume and inertia are theirs. On public shapes the YORP of (25143) Itokawa, (54509) YORP
+and the secondary of 1999 KW4 against obliquity, with and without shadows and self-heating, is Rozitis & Green
+(2013)'s to about 3 % of its range, and BYORP's coefficient of that secondary McMahon & Scheeres (2010)'s within 1 %.
 
 ### `kalast.tpm.roughness` — three ways of modelling roughness
 
