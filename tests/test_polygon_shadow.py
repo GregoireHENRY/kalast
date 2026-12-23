@@ -151,7 +151,8 @@ check(
 )
 
 # --- 2. it is not quantised, which is the whole point ---------------------
-partial = exact[facing & (exact > 1e-9) & (exact < 1 - 1e-9)]
+# (A facet wholly lit may come out a last digit short of 1, in single precision.)
+partial = exact[facing & (exact > 1e-6) & (exact < 1 - 1e-6)]
 # Not "no value lands on a quarter" -- a first version asserted that and
 # failed against correct code, because an exact area may sit on 0.5 by
 # symmetry and nothing forbids it. The property that distinguishes the two

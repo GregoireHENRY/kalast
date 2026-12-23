@@ -360,14 +360,10 @@ pub fn flux_at(
     // Only what the sum below reads: the lit fraction of a facet facing the
     // Sun, the visible fraction of one facing both. The rest would be
     // clipped and thrown away, and the night side is the costliest of all.
-    let lit = opts.shadowing.then(|| {
-        shadowing::lit_fractions_where(tris, sun, |i| facets[i].1 > 0.0)
-    });
-    let vis = opts.visibility.then(|| {
-        shadowing::lit_fractions_where(tris, observer, |i| {
-            facets[i].1 > 0.0 && facets[i].2 > 0.0
-        })
-    });
+    let mut to_sun = opts.shadowing.then(|| shadowing::Boxes::along(tris, sun));
+    let mut to_observer = opts.visibility.then(|| shadowing::Boxes::along(tris, observer));
+    let lit = to_sun.as_mut().map(|b| b.lit_where(|i| facets[i].1 > 0.0));
+    let vis = to_observer.as_mut().map(|b| b.lit_where(|i| facets[i].1 > 0.0 && facets[i].2 > 0.0));
 
     // Where a shadow's edge and the edge of what is hidden both cross a
     // facet, the part both lit and seen is clipped as such: the product of
@@ -380,7 +376,10 @@ pub fn flux_at(
         }
         _ => Vec::new(),
     };
-    let both = shadowing::lit_and_seen(tris, sun, observer, &crossed);
+    let both = match (&mut to_sun, &mut to_observer) {
+        (Some(s), Some(o)) => shadowing::lit_and_seen_by(s, o, &crossed),
+        _ => Vec::new(),
+    };
     let mut both = crossed.iter().zip(&both).peekable();
 
     // Summed in f64, whatever `Float` is. A fine mesh's facets each add a

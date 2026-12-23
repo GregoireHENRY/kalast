@@ -72,39 +72,58 @@ const EPS: Float = 1e-12;
 /// [`LitArea::overflowed`].
 pub const MAX_PIECES: usize = 256;
 
+/// The corners a polygon holds in place. A light curve on a fine mesh clips
+/// tens of millions of polygons an epoch, and an allocation for each was most
+/// of its time; a clipped triangle has a few corners more than three, and the
+/// rare one past this many keeps them on the heap.
+const IN_PLACE: usize = 8;
+
 /// A convex polygon in the projection plane, counter-clockwise.
 #[derive(Debug, Clone, Default)]
 pub struct Poly2 {
-    pub pts: Vec<[Float; 2]>,
+    n: usize,
+    near: [[Float; 2]; IN_PLACE],
+    far: Vec<[Float; 2]>,
 }
 
 impl Poly2 {
-    pub fn tri(a: [Float; 2], b: [Float; 2], c: [Float; 2]) -> Self {
-        // Wound counter-clockwise so every half-plane test below has one
-        // sign convention. A clockwise triangle would invert every `inside`.
-        let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        Self {
-            pts: if cross >= 0.0 {
-                vec![a, b, c]
-            } else {
-                vec![a, c, b]
-            },
+    /// Of these corners, given counter-clockwise.
+    pub fn new(pts: &[[Float; 2]]) -> Self {
+        let mut out = Self::default();
+        for &p in pts {
+            out.push(p);
         }
+        out
+    }
+
+    pub fn tri(a: [Float; 2], b: [Float; 2], c: [Float; 2]) -> Self {
+        Self::new(&wound([a, b, c]))
+    }
+
+    pub fn pts(&self) -> &[[Float; 2]] {
+        if self.n <= IN_PLACE {
+            &self.near[..self.n]
+        } else {
+            &self.far
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, p: [Float; 2]) {
+        if self.n < IN_PLACE {
+            self.near[self.n] = p;
+        } else {
+            if self.n == IN_PLACE {
+                self.far.extend_from_slice(&self.near);
+            }
+            self.far.push(p);
+        }
+        self.n += 1;
     }
 
     /// Twice the signed area, which is what every test here actually wants.
     pub fn area2(&self) -> Float {
-        let n = self.pts.len();
-        if n < 3 {
-            return 0.0;
-        }
-        let mut s = 0.0;
-        for i in 0..n {
-            let p = self.pts[i];
-            let q = self.pts[(i + 1) % n];
-            s += p[0] * q[1] - q[0] * p[1];
-        }
-        s
+        area2(self.pts())
     }
 
     pub fn area(&self) -> Float {
@@ -112,53 +131,87 @@ impl Poly2 {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pts.len() < 3 || self.area2().abs() < EPS
-    }
-
-    /// Sutherland-Hodgman against the half-plane `a x + b y + c >= 0`.
-    ///
-    /// Convex in, convex out, which is the property the whole decomposition
-    /// rests on.
-    fn clip_half_plane(&self, a: Float, b: Float, c: Float) -> Poly2 {
-        let n = self.pts.len();
-        if n == 0 {
-            return Poly2::default();
-        }
-        let mut out: Vec<[Float; 2]> = Vec::with_capacity(n + 2);
-        for i in 0..n {
-            let p = self.pts[i];
-            let q = self.pts[(i + 1) % n];
-            let dp = a * p[0] + b * p[1] + c;
-            let dq = a * q[0] + b * q[1] + c;
-            if dp >= 0.0 {
-                out.push(p);
-            }
-            // Strictly opposite signs: a vertex exactly on the line is
-            // already emitted by the test above, and adding the crossing
-            // there too would duplicate it and can make the area
-            // double-count a degenerate spur.
-            if (dp > 0.0 && dq < 0.0) || (dp < 0.0 && dq > 0.0) {
-                let t = dp / (dp - dq);
-                out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
-            }
-        }
-        Poly2 { pts: out }
+        self.n < 3 || self.area2().abs() < EPS
     }
 }
 
-/// The half-planes of a counter-clockwise convex polygon, inward-positive.
-fn half_planes(poly: &Poly2) -> Vec<(Float, Float, Float)> {
-    let n = poly.pts.len();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let p = poly.pts[i];
-        let q = poly.pts[(i + 1) % n];
-        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-        // Inward normal for a CCW winding is the left normal (-dy, dx).
-        let (a, b) = (-dy, dx);
-        out.push((a, b, -(a * p[0] + b * p[1])));
+/// A half-plane `a x + b y + c >= 0`.
+type HalfPlane = (Float, Float, Float);
+
+/// A triangle's corners counter-clockwise, so that every half-plane test below
+/// has one sign convention: a clockwise triangle would invert every `inside`.
+#[inline]
+fn wound([a, b, c]: [[Float; 2]; 3]) -> [[Float; 2]; 3] {
+    let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if cross >= 0.0 { [a, b, c] } else { [a, c, b] }
+}
+
+/// Twice the signed area of a polygon.
+#[inline]
+fn area2(pts: &[[Float; 2]]) -> Float {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
     }
-    out
+    let mut s = 0.0;
+    for i in 0..n {
+        let p = pts[i];
+        let q = pts[if i + 1 == n { 0 } else { i + 1 }];
+        s += p[0] * q[1] - q[0] * p[1];
+    }
+    s
+}
+
+/// Sutherland-Hodgman: the corners of what a line leaves of a convex polygon on
+/// its inner side, `a x + b y + c >= 0`, and on its outer side.
+///
+/// Convex in, convex out, which is the property the whole decomposition
+/// rests on.
+#[inline]
+fn cut(pts: &[[Float; 2]], (a, b, c): HalfPlane, mut inner: impl FnMut([Float; 2]), mut outer: impl FnMut([Float; 2])) {
+    if pts.is_empty() {
+        return;
+    }
+    let side = |p: [Float; 2]| a * p[0] + b * p[1] + c;
+    let mut dp = side(pts[0]);
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let q = if i + 1 == pts.len() { pts[0] } else { pts[i + 1] };
+        let dq = side(q);
+        if dp >= 0.0 {
+            inner(p);
+        }
+        if dp <= 0.0 {
+            outer(p);
+        }
+        // Strictly opposite signs: a vertex exactly on the line is
+        // already emitted by the test above, and adding the crossing
+        // there too would duplicate it and can make the area
+        // double-count a degenerate spur.
+        if (dp > 0.0 && dq < 0.0) || (dp < 0.0 && dq > 0.0) {
+            let t = dp / (dp - dq);
+            let x = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+            inner(x);
+            outer(x);
+        }
+        dp = dq;
+    }
+}
+
+/// The half-plane on the inner side of the edge from `p` to `q` of a
+/// counter-clockwise polygon.
+#[inline]
+fn half_plane(p: [Float; 2], q: [Float; 2]) -> HalfPlane {
+    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+    // Inward normal for a CCW winding is the left normal (-dy, dx).
+    let (a, b) = (-dy, dx);
+    (a, b, -(a * p[0] + b * p[1]))
+}
+
+/// The half-planes of a counter-clockwise convex polygon, inward-positive.
+fn half_planes(poly: &Poly2) -> Vec<HalfPlane> {
+    let pts = poly.pts();
+    (0..pts.len()).map(|i| half_plane(pts[i], pts[(i + 1) % pts.len()])).collect()
 }
 
 /// `subject \ clipper`, as convex pieces. Both must be convex and CCW.
@@ -167,70 +220,87 @@ fn half_planes(poly: &Poly2) -> Vec<(Float, Float, Float)> {
 /// is what lies inside the first `i-1` half-planes and outside the `i`-th, and
 /// those pieces are disjoint and cover the difference exactly.
 pub fn convex_difference(subject: &Poly2, clipper: &Poly2) -> Vec<Poly2> {
-    if subject.is_empty() {
-        return vec![];
-    }
-    if clipper.is_empty() {
+    if clipper.is_empty() && !subject.is_empty() {
         return vec![subject.clone()];
     }
     let mut pieces = Vec::new();
+    difference(subject, &half_planes(clipper), &mut pieces);
+    pieces
+}
+
+/// [`convex_difference`] for a clipper with an area, given by its half-planes;
+/// the pieces go after those already in `pieces`.
+fn difference(subject: &Poly2, clipper: &[HalfPlane], pieces: &mut Vec<Poly2>) {
+    if subject.is_empty() {
+        return;
+    }
     let mut inside = subject.clone();
-    for (a, b, c) in half_planes(clipper) {
+    for &edge in clipper {
         // Outside this edge, but inside every edge before it.
-        let outside = inside.clip_half_plane(-a, -b, -c);
+        let (mut inner, mut outside) = (Poly2::default(), Poly2::default());
+        cut(inside.pts(), edge, |p| inner.push(p), |p| outside.push(p));
         if !outside.is_empty() {
             pieces.push(outside);
         }
-        inside = inside.clip_half_plane(a, b, c);
+        inside = inner;
         if inside.is_empty() {
             // Nothing of the subject reaches the remaining edges, so the
             // pieces collected so far are the whole difference.
             break;
         }
     }
-    pieces
 }
 
-/// The facet's plane in projection coordinates: `w = a u + b v + c`.
-///
-/// Brož's back-projection, eq. (14), solved from the triangle's own three
-/// projected points rather than from its normal, so it needs no separate
-/// normal and degenerates gracefully. `None` when the triangle is edge-on to
-/// the ray, where it has no projected area and can shadow nothing.
-fn plane_in_projection(p: &[[Float; 3]; 3]) -> Option<(Float, Float, Float)> {
-    let (x0, y0, z0) = (p[0][0], p[0][1], p[0][2]);
-    let (x1, y1, z1) = (p[1][0], p[1][1], p[1][2]);
-    let (x2, y2, z2) = (p[2][0], p[2][1], p[2][2]);
-    let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-    if det.abs() < EPS {
+/// A plane in projection coordinates: the depth `w = a u + b v + c`.
+type Plane = (Float, Float, Float);
+
+#[inline]
+fn depth_at(plane: Plane, m: [Float; 2]) -> Float {
+    plane.0 * m[0] + plane.1 * m[1] + plane.2
+}
+
+/// Where a triangle and an occluder, given by its edges' half-planes, overlap:
+/// the middle of the corners of the part they share. `None` where they share
+/// nothing.
+#[inline]
+fn overlap(region: &[[Float; 2]; 3], edges: &[HalfPlane; 3]) -> Option<[Float; 2]> {
+    // Three lines leave a triangle six corners at most, nine where rounding
+    // folds a sliver.
+    let mut from = [[0.0; 2]; 12];
+    from[..3].copy_from_slice(region);
+    let mut n = 3;
+    for &edge in edges {
+        // Most lines have the whole polygon on one side: nothing to cut.
+        let side = |p: &[Float; 2]| edge.0 * p[0] + edge.1 * p[1] + edge.2;
+        let within = from[..n].iter().filter(|&p| side(p) >= 0.0).count();
+        if within == n {
+            continue;
+        }
+        if within == 0 {
+            return None;
+        }
+        let mut to = [[0.0; 2]; 12];
+        let mut m = 0;
+        let inner = |p| {
+            to[m] = p;
+            m += 1;
+        };
+        cut(&from[..n], edge, inner, |_| ());
+        if m < 3 {
+            return None;
+        }
+        (from, n) = (to, m);
+    }
+    let pts = &from[..n];
+    if area2(pts).abs() < EPS {
         return None;
     }
-    let a = ((z1 - z0) * (y2 - y0) - (z2 - z0) * (y1 - y0)) / det;
-    let b = ((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) / det;
-    Some((a, b, z0 - a * x0 - b * y0))
-}
-
-/// Intersection of two convex polygons: clip one by every half-plane of the
-/// other. Convex in, convex out.
-fn convex_intersection(subject: &Poly2, clipper: &Poly2) -> Poly2 {
-    let mut out = subject.clone();
-    for (a, b, c) in half_planes(clipper) {
-        out = out.clip_half_plane(a, b, c);
-        if out.pts.len() < 3 {
-            return Poly2::default();
-        }
-    }
-    out
-}
-
-fn centroid(poly: &Poly2) -> [Float; 2] {
-    let n = poly.pts.len() as Float;
     let mut s = [0.0, 0.0];
-    for p in &poly.pts {
+    for p in pts {
         s[0] += p[0];
         s[1] += p[1];
     }
-    [s[0] / n, s[1] / n]
+    Some([s[0] / n as Float, s[1] / n as Float])
 }
 
 /// A facet's lit area, and whether the piece cap was hit computing it.
@@ -246,6 +316,12 @@ pub struct LitArea {
 }
 
 impl LitArea {
+    const NOTHING: Self = Self {
+        projected: 0.0,
+        total: 0.0,
+        overflowed: false,
+    };
+
     pub fn fraction(&self) -> Float {
         if self.total <= EPS {
             0.0
@@ -273,22 +349,27 @@ pub fn basis_for(d: Vec3) -> (Vec3, Vec3) {
 /// naively is `O(n^2)` and the whole point of a spatial index. See
 /// [`lit_fractions`].
 pub fn lit_area(target: &[Vec3; 3], occluders: &[[Vec3; 3]], dir: Vec3) -> LitArea {
-    let nothing = LitArea {
-        projected: 0.0,
-        total: 0.0,
-        overflowed: false,
+    let view = View::along(dir);
+    lit(view.flat(target), occluders.iter().map(|o| view.flat(o)), &mut Vec::new())
+}
+
+/// [`lit_area`], from the facet and what may stand in front of it in one
+/// [`View`]; `front` is room to work in.
+fn lit(target: Flat, occluders: impl Iterator<Item = Flat>, front: &mut Vec<Occluder>) -> LitArea {
+    let Some((outline, plane)) = target.from(&target).outline() else {
+        return LitArea::NOTHING;
     };
-    let Some(view) = Seen::along(target, dir) else {
-        return nothing;
-    };
-    let occ = view.occluders(occluders);
-    let all: Vec<usize> = (0..occ.len()).collect();
-    let (projected, overflowed) = uncovered(&view.outline, &all, &occ, view.plane, 0, None);
-    LitArea {
-        projected,
-        total: view.outline.area(),
-        overflowed,
+    let total = 0.5 * area2(&outline).abs();
+    front.clear();
+    for o in occluders.filter_map(|o| o.from(&target).in_front_of(&outline, plane)) {
+        if o.hides(&outline, plane) {
+            // A small facet under a large one: nothing is left.
+            return LitArea { projected: 0.0, total, overflowed: false };
+        }
+        front.push(o);
     }
+    let (projected, overflowed) = uncovered(&outline, front, plane, 0, None);
+    LitArea { projected, total, overflowed }
 }
 
 /// The part of `target` that is both lit and seen: what no occluder toward
@@ -311,103 +392,172 @@ pub fn lit_and_seen_area(
     toward_observer: &[[Vec3; 3]],
     observer: Vec3,
 ) -> LitArea {
-    let (Some(lit), Some(seen)) = (Seen::along(target, sun), Seen::along(target, observer)) else {
-        return LitArea {
-            projected: 0.0,
-            total: 0.0,
-            overflowed: false,
-        };
-    };
-    let occ = lit.occluders(toward_sun);
-    let all: Vec<usize> = (0..occ.len()).collect();
-    let mut pieces = Vec::new();
-    let (_, mut overflowed) = uncovered(&lit.outline, &all, &occ, lit.plane, 0, Some(&mut pieces));
+    let (lit, seen) = (View::along(sun), View::along(observer));
+    both(
+        (&lit, lit.flat(target)),
+        toward_sun.iter().map(|o| lit.flat(o)),
+        (&seen, seen.flat(target)),
+        toward_observer.iter().map(|o| seen.flat(o)),
+    )
+}
 
-    let occ = seen.occluders(toward_observer);
-    let all: Vec<usize> = (0..occ.len()).collect();
-    let mut projected = 0.0;
+/// [`lit_and_seen_area`], from the facet and what may stand in front of it in
+/// the Sun's view and in the observer's.
+fn both(
+    (lit, target): (&View, Flat),
+    toward_sun: impl Iterator<Item = Flat>,
+    (seen, same): (&View, Flat),
+    toward_observer: impl Iterator<Item = Flat>,
+) -> LitArea {
+    let (Some((outline, plane)), Some((shown, across))) = (target.from(&target).outline(), same.from(&same).outline()) else {
+        return LitArea::NOTHING;
+    };
+    let front: Vec<Occluder> = toward_sun.filter_map(|o| o.from(&target).in_front_of(&outline, plane)).collect();
+    let mut pieces = Vec::new();
+    let (_, mut overflowed) = uncovered(&outline, &front, plane, 0, Some(&mut pieces));
+
+    let hiding: Vec<Occluder> = toward_observer.filter_map(|o| o.from(&same).occluder()).collect();
+    let (mut projected, mut front) = (0.0, Vec::new());
     for piece in &pieces {
-        let across: Vec<[Float; 2]> = piece.pts.iter().map(|&q| seen.across(lit.on_facet(q))).collect();
-        for k in 1..across.len() - 1 {
+        let at: Vec<[Float; 2]> = piece.pts().iter().map(|&q| seen.project(lit.on_plane(plane, q))).collect();
+        for k in 1..at.len() - 1 {
             // A fan of triangles, which `uncovered` can quarter.
-            let part = Poly2::tri(across[0], across[k], across[k + 1]);
-            if part.is_empty() {
+            let part = wound([at[0], at[k], at[k + 1]]);
+            if area2(&part).abs() < EPS {
                 continue;
             }
-            let (area, over) = uncovered(&part, &all, &occ, seen.plane, 0, None);
+            front.clear();
+            front.extend(hiding.iter().filter(|o| o.covers(&part, across)));
+            let (area, over) = uncovered(&part, &front, across, 0, None);
             projected += area;
             overflowed |= over;
         }
     }
     LitArea {
         projected,
-        total: seen.outline.area(),
+        total: 0.5 * area2(&shown).abs(),
         overflowed,
     }
 }
 
-/// A facet as seen along a direction: the plane perpendicular to it, the
-/// facet's outline there and its depth over it.
-///
-/// Measured from the facet's first corner, not from the body's centre. An
-/// area is a sum of products of coordinates, and in single precision those of
-/// a facet a thousand times smaller than its distance to the origin are lost
-/// in the rounding: the pieces left between small occluders, of no area, each
-/// kept one, and an eclipse came out 0.07 % too shallow on spheres of 81,920
-/// facets where it is good to a tenth of that.
-struct Seen {
-    origin: Vec3,
+/// The plane perpendicular to a direction, and the depth along it.
+#[derive(Clone, Copy)]
+struct View {
     u: Vec3,
     v: Vec3,
     dir: Vec3,
-    outline: Poly2,
-    plane: (Float, Float, Float),
 }
 
-impl Seen {
-    /// `None` where the facet is edge-on to `dir`, with no outline.
-    fn along(target: &[Vec3; 3], dir: Vec3) -> Option<Self> {
+impl View {
+    fn along(dir: Vec3) -> Self {
         let (u, v) = basis_for(dir);
-        let origin = target[0];
-        let corners = target.map(|p| p - origin);
-        let [a, b, c] = corners.map(|p| [p.dot(u), p.dot(v)]);
-        let outline = Poly2::tri(a, b, c);
-        if outline.area() <= EPS {
-            return None;
-        }
-        let plane = plane_in_projection(&corners.map(|p| [p.dot(u), p.dot(v), p.dot(dir)]))?;
-        Some(Self { origin, u, v, dir, outline, plane })
+        Self { u, v, dir }
     }
 
-    /// The projection of a point given from the facet's first corner.
-    fn across(&self, p: Vec3) -> [Float; 2] {
+    #[inline]
+    fn project(&self, p: Vec3) -> [Float; 2] {
         [p.dot(self.u), p.dot(self.v)]
     }
 
-    /// The facet's point that `q` is the projection of, from its first corner.
-    /// The three axes are orthogonal, and `dir` may be of any length.
-    fn on_facet(&self, q: [Float; 2]) -> Vec3 {
-        let w = self.plane.0 * q[0] + self.plane.1 * q[1] + self.plane.2;
+    #[inline]
+    fn flat(&self, t: &[Vec3; 3]) -> Flat {
+        Flat {
+            at: t.map(|p| self.project(p)),
+            depth: t.map(|p| p.dot(self.dir)),
+        }
+    }
+
+    /// The point of a facet's plane that `q` is the projection of, from the
+    /// same origin as they are. The three axes are orthogonal, and `dir` may be
+    /// of any length.
+    fn on_plane(&self, plane: Plane, q: [Float; 2]) -> Vec3 {
+        let w = depth_at(plane, q);
         let (u2, v2, d2) = (self.u.length_squared(), self.v.length_squared(), self.dir.length_squared());
         self.u * (q[0] / u2) + self.v * (q[1] / v2) + self.dir * (w / d2)
     }
+}
 
-    /// What may stand in front, in this projection; an edge-on one has no
-    /// projected area to cast, and no plane.
-    fn occluders(&self, occluders: &[[Vec3; 3]]) -> Vec<Occluder> {
-        occluders
-            .iter()
-            .filter_map(|o| {
-                let corners = o.map(|p| p - self.origin);
-                let [a, b, c] = corners.map(|p| self.across(p));
-                let poly = Poly2::tri(a, b, c);
-                if poly.is_empty() {
-                    return None;
-                }
-                let plane = plane_in_projection(&corners.map(|p| [p.dot(self.u), p.dot(self.v), p.dot(self.dir)]))?;
-                Some(Occluder { poly, plane })
-            })
-            .collect()
+/// A triangle in a [`View`]: its corners in the plane, and their depths.
+#[derive(Clone, Copy)]
+struct Flat {
+    at: [[Float; 2]; 3],
+    depth: [Float; 3],
+}
+
+impl Flat {
+    /// Measured from the first corner of `facet`, not from the body's centre.
+    /// An area is a sum of products of coordinates, and in single precision
+    /// those of a facet a thousand times smaller than its distance to the
+    /// origin are lost in the rounding: the pieces left between small
+    /// occluders, of no area, each kept one, and an eclipse came out 0.07 % too
+    /// shallow on spheres of 81,920 facets where it is good to a tenth of that.
+    /// A corner two triangles share stays the same number in both.
+    #[inline]
+    fn from(&self, facet: &Flat) -> Self {
+        let ([u, v], w) = (facet.at[0], facet.depth[0]);
+        Self {
+            at: self.at.map(|[x, y]| [x - u, y - v]),
+            depth: self.depth.map(|z| z - w),
+        }
+    }
+
+    /// The facet's plane in projection coordinates.
+    ///
+    /// Brož's back-projection, eq. (14), solved from the triangle's own three
+    /// projected points rather than from its normal, so it needs no separate
+    /// normal and degenerates gracefully. `None` when the triangle is edge-on to
+    /// the ray, where it has no projected area and can shadow nothing.
+    #[inline]
+    fn plane(&self) -> Option<Plane> {
+        let [[x0, y0], [x1, y1], [x2, y2]] = self.at;
+        let [z0, z1, z2] = self.depth;
+        let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if det.abs() < EPS {
+            return None;
+        }
+        let a = ((z1 - z0) * (y2 - y0) - (z2 - z0) * (y1 - y0)) / det;
+        let b = ((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) / det;
+        Some((a, b, z0 - a * x0 - b * y0))
+    }
+
+    /// The outline and the plane of a facet to be shaded; `None` where it is
+    /// edge-on, with no outline.
+    #[inline]
+    fn outline(&self) -> Option<([[Float; 2]; 3], Plane)> {
+        let outline = wound(self.at);
+        if 0.5 * area2(&outline).abs() <= EPS {
+            return None;
+        }
+        Some((outline, self.plane()?))
+    }
+
+    /// Its edges as half-planes, inward-positive; `None` where it is edge-on,
+    /// with no projected area to cast.
+    #[inline]
+    fn edges(&self) -> Option<[HalfPlane; 3]> {
+        let [a, b, c] = wound(self.at);
+        if area2(&[a, b, c]).abs() < EPS {
+            return None;
+        }
+        Some([half_plane(a, b), half_plane(b, c), half_plane(c, a)])
+    }
+
+    fn occluder(&self) -> Option<Occluder> {
+        Some(Occluder {
+            edges: self.edges()?,
+            plane: self.plane()?,
+        })
+    }
+
+    /// Itself as an occluder, where it covers some of `region`, a triangle of
+    /// the target in the projection plane. Most of a facet's candidates are
+    /// its neighbours, which only touch it: their plane is not needed.
+    #[inline]
+    fn in_front_of(&self, region: &[[Float; 2]; 3], target: Plane) -> Option<Occluder> {
+        let edges = self.edges()?;
+        let m = overlap(region, &edges)?;
+        let plane = self.plane()?;
+        (depth_at(plane, m) > depth_at(target, m)).then_some(Occluder { edges, plane })
     }
 }
 
@@ -426,108 +576,110 @@ const SPLIT_ABOVE: usize = 8;
 /// How many times a facet may be quartered: into 4^6 = 4096 at most.
 const MAX_DEPTH: u32 = 6;
 
-/// An occluder in the projection plane: its triangle, and its plane as
-/// depth `w = a u + b v + c`.
+/// An occluder in the projection plane: its edges' half-planes, and its plane.
+#[derive(Clone, Copy)]
 struct Occluder {
-    poly: Poly2,
-    plane: (Float, Float, Float),
+    edges: [HalfPlane; 3],
+    plane: Plane,
+}
+
+impl Occluder {
+    /// Whether it is in front of `region`, a triangle of the target in the
+    /// projection plane, where the two overlap.
+    ///
+    /// Which of the two is in front is decided **at the centroid of their
+    /// overlap**, not at either triangle's own centroid.
+    ///
+    /// Comparing triangle centroids is the obvious thing and it is wrong for a
+    /// facet near grazing incidence: such a facet is nearly edge-on, its plane
+    /// is steep in projection, and its centroid depth says almost nothing
+    /// about the depth where it actually meets an occluder. Measured against a
+    /// converged ray trace on a cratered sphere, that version disagreed by up
+    /// to 0.435 on facets with mu_i < 0.05 -- immaterial for flux, since those
+    /// facets carry 0.22 % of the lit area, but wrong, and wrong in the regime
+    /// shadows come from. Two facets that do not cut through each other keep
+    /// one in front over all their overlap, so deciding it on a quarter's
+    /// share of the overlap gives the same answer.
+    fn covers(&self, region: &[[Float; 2]; 3], target: Plane) -> bool {
+        // Behind the target where they meet: no shadow.
+        overlap(region, &self.edges).is_some_and(|m| depth_at(self.plane, m) > depth_at(target, m))
+    }
+
+    /// Whether it covers all of `region`, and is in front of all of it, both
+    /// by more than rounding: nothing is left of the region then.
+    fn hides(&self, region: &[[Float; 2]; 3], target: Plane) -> bool {
+        let clear = |(a, b, c): HalfPlane, size: Float, p: &[Float; 2]| {
+            let (x, y) = (a * p[0], b * p[1]);
+            x + y + c > 32.0 * Float::EPSILON * (x.abs() + y.abs() + c.abs() + size)
+        };
+        let over = (self.plane.0 - target.0, self.plane.1 - target.1, self.plane.2 - target.2);
+        region.iter().all(|p| {
+            let size = [self.plane, target].iter().map(|q| (q.0 * p[0]).abs() + (q.1 * p[1]).abs() + q.2.abs()).sum();
+            self.edges.iter().all(|&e| clear(e, 0.0, p)) && clear(over, size, p)
+        })
+    }
 }
 
 /// The area of `region`, a triangle of the target in the projection plane,
-/// that no occluder in front of the target covers; and whether the piece cap
-/// was hit, which makes the area an upper bound. Its convex pieces go into
-/// `keep`, when there is one.
+/// that `front`, the occluders that cover some of it, leave; and whether the
+/// piece cap was hit, which makes the area an upper bound. Its convex pieces
+/// go into `keep`, when there is one.
 fn uncovered(
-    region: &Poly2,
-    cands: &[usize],
-    occ: &[Occluder],
-    target: (Float, Float, Float),
+    region: &[[Float; 2]; 3],
+    front: &[Occluder],
+    target: Plane,
     depth: u32,
     mut keep: Option<&mut Vec<Poly2>>,
 ) -> (Float, bool) {
-    // Which of the two is in front is decided **at the centroid of their
-    // overlap**, not at either triangle's own centroid.
-    //
-    // Comparing triangle centroids is the obvious thing and it is wrong for a
-    // facet near grazing incidence: such a facet is nearly edge-on, its plane
-    // is steep in projection, and its centroid depth says almost nothing
-    // about the depth where it actually meets an occluder. Measured against a
-    // converged ray trace on a cratered sphere, that version disagreed by up
-    // to 0.435 on facets with mu_i < 0.05 -- immaterial for flux, since those
-    // facets carry 0.22 % of the lit area, but wrong, and wrong in the regime
-    // shadows come from. Two facets that do not cut through each other keep
-    // one in front over all their overlap, so deciding it on a quarter's
-    // share of the overlap gives the same answer.
-    let front: Vec<usize> = cands
-        .iter()
-        .copied()
-        .filter(|&k| {
-            let o = &occ[k];
-            let overlap = convex_intersection(region, &o.poly);
-            if overlap.is_empty() {
-                return false;
-            }
-            let m = centroid(&overlap);
-            let w_t = target.0 * m[0] + target.1 * m[1] + target.2;
-            let w_o = o.plane.0 * m[0] + o.plane.1 * m[1] + o.plane.2;
-            w_o > w_t // behind the target where they meet: no shadow
-        })
-        .collect();
     if front.is_empty() {
         if let Some(keep) = keep {
-            keep.push(region.clone());
+            keep.push(Poly2::new(region));
         }
-        return (region.area(), false);
+        return (0.5 * area2(region).abs(), false);
     }
 
     if front.len() > SPLIT_ABOVE && depth < MAX_DEPTH {
         let (mut area, mut overflowed) = (0.0, false);
+        let mut over = Vec::with_capacity(front.len());
         for quarter in quarters(region) {
-            let (a, o) = uncovered(&quarter, &front, occ, target, depth + 1, keep.as_deref_mut());
+            over.clear();
+            over.extend(front.iter().filter(|o| o.covers(&quarter, target)));
+            let (a, o) = uncovered(&quarter, &over, target, depth + 1, keep.as_deref_mut());
             area += a;
             overflowed |= o;
         }
         return (area, overflowed);
     }
 
-    let mut pieces = vec![region.clone()];
-    for &k in &front {
-        let mut next = Vec::with_capacity(pieces.len());
+    let (mut pieces, mut next, mut overflowed) = (vec![Poly2::new(region)], Vec::new(), false);
+    for o in front {
+        next.clear();
         for p in &pieces {
-            next.extend(convex_difference(p, &occ[k].poly));
+            difference(p, &o.edges, &mut next);
         }
         if next.len() > MAX_PIECES {
             // What is left before this occluder: the occluders after it are
             // not subtracted, so an upper bound.
-            let area = pieces.iter().map(|p| p.area()).sum();
-            if let Some(keep) = keep {
-                keep.extend(pieces);
-            }
-            return (area, true);
+            overflowed = true;
+            break;
         }
-        pieces = next;
+        std::mem::swap(&mut pieces, &mut next);
         if pieces.is_empty() {
             break;
         }
     }
     let area = pieces.iter().map(|p| p.area()).sum();
     if let Some(keep) = keep {
-        keep.extend(pieces);
+        keep.append(&mut pieces);
     }
-    (area, false)
+    (area, overflowed)
 }
 
 /// A triangle cut into four by its edges' midpoints.
-fn quarters(t: &Poly2) -> [Poly2; 4] {
-    let [a, b, c] = [t.pts[0], t.pts[1], t.pts[2]];
+fn quarters(&[a, b, c]: &[[Float; 2]; 3]) -> [[[Float; 2]; 3]; 4] {
     let mid = |p: [Float; 2], q: [Float; 2]| [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
     let (ab, bc, ca) = (mid(a, b), mid(b, c), mid(c, a));
-    [
-        Poly2::tri(a, ab, ca),
-        Poly2::tri(ab, b, bc),
-        Poly2::tri(ca, bc, c),
-        Poly2::tri(ab, bc, ca),
-    ]
+    [wound([a, ab, ca]), wound([ab, b, bc]), wound([ca, bc, c]), wound([ab, bc, ca])]
 }
 
 #[cfg(test)]
@@ -638,9 +790,7 @@ mod tests {
     fn a_half_covering_square_leaves_exactly_half() {
         // The unit triangle cut by x >= 0.5 has area 0.5 * (0.5)^2 = 0.125
         // remaining on the far side, so the near side keeps 0.375.
-        let cover = Poly2 {
-            pts: vec![[0.5, -1.0], [3.0, -1.0], [3.0, 3.0], [0.5, 3.0]],
-        };
+        let cover = Poly2::new(&[[0.5, -1.0], [3.0, -1.0], [3.0, 3.0], [0.5, 3.0]]);
         let d = convex_difference(&unit(), &cover);
         let a: Float = d.iter().map(|p| p.area()).sum();
         assert!((a - 0.375).abs() < 1e-12, "got {a}, want 0.375");
@@ -828,9 +978,9 @@ mod tests {
 ///
 /// The naive form is `O(n^2)` clips. Because the rays are parallel, the
 /// candidate occluders of a facet are exactly those whose *projected* bounding
-/// box overlaps its own, so triangles are bucketed into a grid in the
-/// projection plane and each facet only meets the ones sharing its cells. That
-/// is the same observation the method itself rests on, applied twice.
+/// box overlaps its own, so triangles are put into grids in the projection
+/// plane and each facet only meets the ones near it. That is the same
+/// observation the method itself rests on, applied twice.
 ///
 /// `dir` points from the body toward the light or the observer, and need not
 /// be normalised -- only its direction is used, and depth comparisons are
@@ -850,23 +1000,7 @@ pub fn lit_fractions_where(
     dir: Vec3,
     need: impl Fn(usize) -> bool,
 ) -> Vec<LitArea> {
-    if tris.is_empty() {
-        return vec![];
-    }
-    let mut boxes = Boxes::along(tris, dir);
-    (0..tris.len())
-        .map(|t| {
-            if !need(t) {
-                return LitArea {
-                    projected: 0.0,
-                    total: 0.0,
-                    overflowed: false,
-                };
-            }
-            boxes.in_front(t);
-            lit_area(&tris[t], &boxes.found, boxes.dir)
-        })
-        .collect()
+    Boxes::along(tris, dir).lit_where(need)
 }
 
 /// The share of each of `facets` that is both lit from `sun` and seen from
@@ -877,110 +1011,209 @@ pub fn lit_and_seen(tris: &[[Vec3; 3]], sun: Vec3, observer: Vec3, facets: &[usi
     if facets.is_empty() {
         return vec![];
     }
-    let (mut to_sun, mut to_observer) = (Boxes::along(tris, sun), Boxes::along(tris, observer));
+    lit_and_seen_by(&mut Boxes::along(tris, sun), &mut Boxes::along(tris, observer), facets)
+}
+
+/// [`lit_and_seen`], from the same mesh along the two directions.
+pub(crate) fn lit_and_seen_by(to_sun: &mut Boxes, to_observer: &mut Boxes, facets: &[usize]) -> Vec<LitArea> {
     facets
         .iter()
         .map(|&t| {
             to_sun.in_front(t);
             to_observer.in_front(t);
-            lit_and_seen_area(&tris[t], &to_sun.found, to_sun.dir, &to_observer.found, to_observer.dir)
+            both(
+                (&to_sun.view, to_sun.flat[t]),
+                to_sun.found(),
+                (&to_observer.view, to_observer.flat[t]),
+                to_observer.found(),
+            )
         })
         .collect()
 }
 
-/// A mesh's triangles by their boxes in the plane perpendicular to `dir`, in
-/// a grid: which of them may stand in front of one.
-struct Boxes<'a> {
-    tris: &'a [[Vec3; 3]],
-    dir: Vec3,
-    lo: Vec<[Float; 2]>,
-    hi: Vec<[Float; 2]>,
-    origin: [Float; 2],
-    cell: [Float; 2],
-    side: usize,
-    buckets: Vec<Vec<u32>>,
-    /// What `in_front` found, and which: kept to be filled again.
-    found: Vec<[Vec3; 3]>,
-    which: Vec<u32>,
+/// A mesh's triangles in the plane perpendicular to a direction, and which of
+/// them may stand in front of one.
+pub(crate) struct Boxes {
+    view: View,
+    flat: Vec<Flat>,
+    held: Vec<Held>,
+    grids: Vec<Grid>,
+    /// What `in_front` found, in the order it is subtracted; and room for
+    /// `lit`. Kept to be filled again.
+    which: Vec<u64>,
+    front: Vec<Occluder>,
 }
 
-impl<'a> Boxes<'a> {
-    fn along(tris: &'a [[Vec3; 3]], dir: Vec3) -> Self {
-        let n = tris.len();
+/// A triangle's box in the plane, and its depth.
+#[derive(Clone, Copy)]
+struct Held {
+    lo: [Float; 2],
+    hi: [Float; 2],
+    depth: Float,
+    who: u32,
+    /// The cell its lower corner is in, of one grid over the whole mesh with
+    /// about 8 triangles a cell: where two boxes meet first in it gives the
+    /// order in which a facet's occluders are subtracted. Any order is right,
+    /// but the last digits depend on it.
+    cell: [u16; 2],
+}
+
+impl Boxes {
+    pub(crate) fn along(tris: &[[Vec3; 3]], dir: Vec3) -> Self {
         let dir = dir.normalize();
-        let (u, v) = basis_for(dir);
+        let view = View::along(dir);
+        let flat: Vec<Flat> = tris.iter().map(|t| view.flat(t)).collect();
 
         // Projected bounding boxes, and the extent they all live in.
-        let mut lo = vec![[Float::MAX; 2]; n];
-        let mut hi = vec![[Float::MIN; 2]; n];
         let (mut gmin, mut gmax) = ([Float::MAX; 2], [Float::MIN; 2]);
+        let mut held: Vec<Held> = Vec::with_capacity(tris.len());
         for (t, tri) in tris.iter().enumerate() {
-            for p in tri {
-                let q = [p.dot(u), p.dot(v)];
+            let (mut lo, mut hi) = ([Float::MAX; 2], [Float::MIN; 2]);
+            for q in flat[t].at {
                 for k in 0..2 {
-                    lo[t][k] = lo[t][k].min(q[k]);
-                    hi[t][k] = hi[t][k].max(q[k]);
-                    gmin[k] = gmin[k].min(q[k]);
-                    gmax[k] = gmax[k].max(q[k]);
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
                 }
             }
+            for k in 0..2 {
+                gmin[k] = gmin[k].min(lo[k]);
+                gmax[k] = gmax[k].max(hi[k]);
+            }
+            let depth = (tri[0] + tri[1] + tri[2]).dot(dir) / 3.0;
+            held.push(Held { lo, hi, depth, who: t as u32, cell: [0; 2] });
         }
-
-        // Roughly 8 triangles a cell, the same target the Python prototype used.
-        let side = ((n as Float / 8.0).sqrt().ceil() as usize).max(1);
-        let cell = [
-            ((gmax[0] - gmin[0]) / side as Float).max(EPS),
-            ((gmax[1] - gmin[1]) / side as Float).max(EPS),
-        ];
-        let mut boxes = Self {
-            tris,
-            dir,
-            lo,
-            hi,
-            origin: gmin,
-            cell,
-            side,
-            buckets: vec![Vec::new(); side * side],
-            found: Vec::new(),
-            which: Vec::new(),
-        };
-        for t in 0..n {
-            for i in boxes.cells(t, 0) {
-                for j in boxes.cells(t, 1) {
-                    boxes.buckets[i * side + j].push(t as u32);
-                }
+        let side = ((tris.len() as Float / 8.0).sqrt().ceil() as usize).clamp(1, u16::MAX as usize);
+        for k in 0..2 {
+            let cell = ((gmax[k] - gmin[k]) / side as Float).max(EPS);
+            for h in &mut held {
+                h.cell[k] = (((h.lo[k] - gmin[k]) / cell) as isize).clamp(0, side as isize - 1) as u16;
             }
         }
-        boxes
+        let grids = Grid::by_size(&held);
+        Self { view, flat, held, grids, which: Vec::new(), front: Vec::new() }
     }
 
-    fn cells(&self, t: usize, k: usize) -> std::ops::RangeInclusive<usize> {
-        let of = |x: Float| (((x - self.origin[k]) / self.cell[k]) as isize).clamp(0, self.side as isize - 1) as usize;
-        of(self.lo[t][k])..=of(self.hi[t][k])
+    pub(crate) fn lit_where(&mut self, need: impl Fn(usize) -> bool) -> Vec<LitArea> {
+        (0..self.flat.len())
+            .map(|t| {
+                if !need(t) {
+                    return LitArea::NOTHING;
+                }
+                self.in_front(t);
+                let near = self.which.iter().map(|&key| self.flat[key as u32 as usize]);
+                lit(self.flat[t], near, &mut self.front)
+            })
+            .collect()
     }
 
     /// The triangles whose box overlaps `t`'s and that are in front of it,
-    /// into `found`. Both tests are cheap next to a clip.
+    /// into `which`. Both tests are cheap next to a clip.
     fn in_front(&mut self, t: usize) {
-        self.found.clear();
-        self.which.clear();
-        let depth_of = |t: &[Vec3; 3]| (t[0] + t[1] + t[2]).dot(self.dir) / 3.0;
-        let d_t = depth_of(&self.tris[t]);
-        for i in self.cells(t, 0) {
-            for j in self.cells(t, 1) {
-                for &o in &self.buckets[i * self.side + j] {
-                    let a = o as usize;
-                    if a == t || self.which.contains(&o) {
-                        continue;
-                    }
-                    if (0..2).any(|k| self.lo[a][k] > self.hi[t][k] || self.hi[a][k] < self.lo[t][k]) {
-                        continue;
-                    }
-                    if depth_of(&self.tris[a]) <= d_t {
-                        continue;
-                    }
-                    self.which.push(o);
-                    self.found.push(self.tris[a]);
+        let (held, which) = (self.held[t], &mut self.which);
+        which.clear();
+        for grid in &self.grids {
+            grid.near(&held, |o| {
+                let first = |k: usize| held.cell[k].max(o.cell[k]) as u64;
+                which.push(first(0) << 48 | first(1) << 32 | o.who as u64);
+            });
+        }
+        which.sort_unstable();
+    }
+
+    fn found(&self) -> impl Iterator<Item = Flat> + '_ {
+        self.which.iter().map(|&key| self.flat[key as u32 as usize])
+    }
+}
+
+/// Boxes of about one size in a grid, each in the cell of its lower corner.
+///
+/// A grid a size, because a mesh's facets are rarely of one: over a binary,
+/// whose moon has facets a tenth of its primary's, one grid has hundreds of
+/// the moon's in a cell.
+struct Grid {
+    origin: [Float; 2],
+    /// The width of a cell, and of the widest box.
+    cell: Float,
+    reach: Float,
+    sides: [usize; 2],
+    /// Where each cell's boxes start in `held`; a row's cells follow one another.
+    start: Vec<u32>,
+    held: Vec<Held>,
+}
+
+impl Grid {
+    /// The boxes in grids of sizes a factor 2 apart, the smallest together.
+    fn by_size(all: &[Held]) -> Vec<Self> {
+        const SIZES: usize = 8;
+        let size = |h: &Held| (h.hi[0] - h.lo[0]).max(h.hi[1] - h.lo[1]);
+        let widest = all.iter().map(size).fold(0.0, Float::max);
+        let mut by: [Vec<Held>; SIZES] = Default::default();
+        for h in all {
+            let (s, mut of, mut k) = (size(h), 0.5 * widest, 0);
+            while s <= of && k + 1 < SIZES {
+                of *= 0.5;
+                k += 1;
+            }
+            by[k].push(*h);
+        }
+        by.into_iter().filter(|g| !g.is_empty()).map(|g| Self::of(&g, g.iter().map(size).fold(0.0, Float::max))).collect()
+    }
+
+    fn of(all: &[Held], widest: Float) -> Self {
+        let (mut lo, mut hi) = ([Float::MAX; 2], [Float::MIN; 2]);
+        for h in all {
+            for k in 0..2 {
+                lo[k] = lo[k].min(h.lo[k]);
+                hi[k] = hi[k].max(h.lo[k]);
+            }
+        }
+        // Rounded up, so that no box is missed by a last digit; and no more
+        // cells than about one a box, where a few are spread widely.
+        let reach = widest * 1.001;
+        let cell = reach.max(((hi[0] - lo[0]) * (hi[1] - lo[1]) / all.len() as Float).sqrt()).max(EPS);
+        let mut grid = Self { origin: lo, cell, reach, sides: [1; 2], start: Vec::new(), held: all.to_vec() };
+        grid.sides = [grid.at(hi[0], 0) as usize + 1, grid.at(hi[1], 1) as usize + 1];
+        let of = |h: &Held| grid.at(h.lo[0], 0) as usize * grid.sides[1] + grid.at(h.lo[1], 1) as usize;
+        let mut start = vec![0u32; grid.sides[0] * grid.sides[1] + 1];
+        for h in all {
+            start[of(h) + 1] += 1;
+        }
+        for c in 1..start.len() {
+            start[c] += start[c - 1];
+        }
+        let mut next = start.clone();
+        let mut held = all.to_vec();
+        for h in all {
+            let c = of(h);
+            held[next[c] as usize] = *h;
+            next[c] += 1;
+        }
+        (grid.start, grid.held) = (start, held);
+        grid
+    }
+
+    fn at(&self, x: Float, k: usize) -> isize {
+        ((x - self.origin[k]) / self.cell).floor() as isize
+    }
+
+    /// Each box that overlaps `t`'s and is in front of it.
+    #[inline]
+    fn near(&self, t: &Held, mut f: impl FnMut(&Held)) {
+        let (mut from, mut to) = ([0; 2], [0; 2]);
+        for k in 0..2 {
+            let (a, b) = (self.at(t.lo[k] - self.reach, k), self.at(t.hi[k], k));
+            if b < 0 || a >= self.sides[k] as isize {
+                return;
+            }
+            from[k] = a.max(0) as usize;
+            to[k] = b.min(self.sides[k] as isize - 1) as usize;
+        }
+        for i in from[0]..=to[0] {
+            let row = i * self.sides[1];
+            for o in &self.held[self.start[row + from[1]] as usize..self.start[row + to[1] + 1] as usize] {
+                let apart = (o.lo[0] > t.hi[0]) | (o.hi[0] < t.lo[0]) | (o.lo[1] > t.hi[1]) | (o.hi[1] < t.lo[1]);
+                if !apart && o.depth > t.depth && o.who != t.who {
+                    f(o);
                 }
             }
         }
