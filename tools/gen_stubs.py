@@ -745,10 +745,18 @@ TARGETS = {
     "src/tpm/stepper.rs": "kalast/tpm/core.pyi",
     # The exchange between facets keeps its binding beside the physics too.
     "src/tpm/exchange.rs": "kalast/tpm/exchange.pyi",
+    # The first scattering by a law (`Scattering`), registered in `exchange` beside the view factors.
+    "src/tpm/directional.rs": "kalast/tpm/exchange.pyi",
+    # The forces of what a body sends out (Yarkovsky, YORP), the binding beside the physics.
+    "src/tpm/forces.rs": "kalast/tpm/forces.pyi",
     # Both roughness models in one module: Kuehrt's correction (`Crater`, its binding under src/py/) and the
     # craters in the boundary condition (`CraterColumns`, its binding beside the physics).
     "src/py/tpm/roughness.rs": "kalast/tpm/roughness.pyi",
     "src/tpm/craters.rs": "kalast/tpm/roughness.pyi",
+    # The relief of triangles (`Relief`, `ReliefColumns`, `ReliefProfiles`), registered in the same module: without
+    # this line their stubs were `Any`, and a script's author could not read that `ReliefProfiles` takes its
+    # latitudes in degrees (11 December 2026).
+    "src/tpm/relief.rs": "kalast/tpm/roughness.pyi",
     # Not under src/py/: `scattering` keeps its `#[pyclass]` inline with the
     # physics rather than in a separate binding file, since the struct is
     # the same either way and splitting it would put the parameter docs a

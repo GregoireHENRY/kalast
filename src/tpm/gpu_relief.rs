@@ -47,7 +47,8 @@ struct Params {
     density: f32,
     reflected: u32,
     layers: u32,
-    _pad: [u32; 3],
+    hapke: u32,
+    _pad: [u32; 2],
 }
 
 fn stored(device: &wgpu::Device, label: &str, contents: &[u8], extra: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -300,7 +301,8 @@ impl GpuReliefColumns {
             density: self.columns.density as f32,
             reflected: physics.reflected as u32,
             layers: self.layers as u32,
-            _pad: [0; 3],
+            hapke: self.laws.hapke as u32,
+            _pad: [0; 2],
         })
     }
 
@@ -502,12 +504,14 @@ mod tests {
     #[test]
     fn the_gpu_is_the_cpu() {
         let Some(ctx) = device() else { return };
-        for (physics, method, ls) in [(Physics::KALAST, ViewMethod::Rays { rays: 256 }, false), (Physics::SENSHU, ViewMethod::Disc, true)] {
+        // The albedo's law: none, Lommel-Seeliger's, Hapke's.
+        for (physics, method, law) in [(Physics::KALAST, ViewMethod::Rays { rays: 256 }, 0), (Physics::SENSHU, ViewMethod::Disc, 1), (Physics::SENSHU, ViewMethod::Disc, 2)] {
             let mut r = Relief::senshu(Senshu { divisions: 1, ..Default::default() }, true, 4, 360).unwrap();
             r.compute_views(method).unwrap();
             let c = ReliefColumns::new(&normals(40), Arc::new(r), 0.9, physics).unwrap();
             let mut prop = material(0.1, 0.9);
-            prop.laws.lommel_seeliger = ls;
+            prop.laws.lommel_seeliger = law == 1;
+            prop.laws.hapke = law == 2;
             let layers = 8;
             let mut gpu = GpuReliefColumns::new(ctx.clone(), &c, layers, 0.003, &prop, Scheme::CrankNicolson, Newton::default()).unwrap();
             let t = Array2::from_shape_fn((layers, c.columns()), |(_, k)| 150.0 + 200.0 * ((k * 7919) % 1000) as Float / 1000.0);

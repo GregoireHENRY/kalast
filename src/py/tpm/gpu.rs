@@ -389,6 +389,19 @@ impl GpuStepper {
         self.inner.insolate(sun_pos, au).map_err(crate::tpm::core::py::value_error)
     }
 
+    /// The solar constant `S` (W/m2 at 1 au) of the sunlight `step_sun` and `insolate` compute:
+    /// `util.SOLAR_CONSTANT` until set. Set it each step from `core.SolarConstant.at(epoch)` to follow the
+    /// solar cycle, as `core.insolation(..., solar_constant=)` does on the CPU. Finite and not negative.
+    #[getter]
+    fn solar_constant(&self) -> crate::Float {
+        self.inner.solar_constant()
+    }
+
+    #[setter]
+    fn set_solar_constant(&mut self, s: crate::Float) -> PyResult<()> {
+        self.inner.set_solar_constant(s).map_err(crate::tpm::core::py::value_error)
+    }
+
     /// One step of `dt` (s) from the fluxes already on the GPU: those `insolate` wrote, with what
     /// `GpuExchange.exchange` added. Does not block.
     fn step_flux(&mut self, dt: crate::Float) -> PyResult<()> {
@@ -1148,6 +1161,20 @@ impl GpuExchange {
         self.inner.exchange(&mut bodies, crate::tpm::exchange::Bounces { most: bounces, tolerance }).map_err(crate::tpm::core::py::value_error)
     }
 
+    /// The sunlight's first scattering by `scattering`'s law from now on (an
+    /// `exchange.Scattering` of the same facets): Lommel–Seeliger's or
+    /// Hapke's; a Lambert one takes the exchange back as it was. Give the
+    /// direction of the Sun with `set_sun` before each run; inside the loop
+    /// (`exchange`), each body's sunlight must come from its `insolate`.
+    fn set_scattering(&mut self, scattering: PyRef<'_, crate::tpm::directional::py::Scattering>) -> PyResult<()> {
+        self.inner.set_scattering(&scattering.inner).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// The direction of the Sun in the facets' frame, for a scattering law.
+    fn set_sun(&self, sun: [f64; 3]) -> PyResult<()> {
+        self.inner.set_sun(glam::DVec3::from_array(sun)).map_err(crate::tpm::core::py::value_error)
+    }
+
     /// The passes `absorbed` takes for these `bounces` and `tolerance`.
     #[pyo3(signature = (bounces=0, tolerance=1.0e-6))]
     fn passes(&self, bounces: usize, tolerance: crate::Float) -> PyResult<usize> {
@@ -1158,5 +1185,115 @@ impl GpuExchange {
     #[getter]
     fn facets(&self) -> usize {
         self.inner.facets()
+    }
+}
+
+/// The force and the torque of what the facets send out, on the GPU: the
+/// twin of `kalast.tpm.forces.Recoil.apply`, each step's into a slot, the
+/// slots read back together.
+///
+/// ```python
+/// r = forces.Recoil(triangles, bodies=[(0, n1), (n1, n2)], factors=vf)
+/// gpu = GpuRecoil(r, slots=360, context=ctx)
+/// for step in range(360):
+///     ...                                     # the steppers stepped, the exchange run
+///     gpu.push_exchange(exchange)             # or push_steppers(steppers, albedo, emissivity), or push(sent)
+/// force, torque = gpu.read()                  # (steps, bodies, 3) each, N and N m
+/// ```
+///
+/// What each facet sends out comes from the host (`push`), from the bodies'
+/// steppers (`push_steppers`: `e sigma T^4` of each surface and the direct
+/// sunlight it scatters, from the stepper's sunlight pass, whose flux has to
+/// be that sunlight alone), or from an exchange's radiosities, with their
+/// reflections (`push_exchange`). Each step is summed on the GPU in single
+/// precision, pairwise.
+#[pyo3::pyclass(unsendable, name = "GpuRecoil", module = "kalast._rs.tpm.gpu")]
+pub struct GpuRecoil {
+    inner: crate::tpm::gpu_forces::GpuRecoil,
+}
+
+#[pyo3::pymethods]
+impl GpuRecoil {
+    #[new]
+    #[pyo3(signature = (recoil, slots=1024, context=None))]
+    fn new(recoil: PyRef<'_, crate::tpm::forces::py::Recoil>, slots: usize, context: Option<GpuContext>) -> PyResult<Self> {
+        let ctx = match context {
+            Some(c) => c.inner,
+            None => crate::gpu::Context::new().map_err(pyo3::exceptions::PyRuntimeError::new_err)?,
+        };
+        crate::tpm::gpu_forces::GpuRecoil::new(ctx, &recoil.inner, slots).map(|inner| Self { inner }).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each facet sends out (W/m2, one a facet), added up into the next slot.
+    fn push(&mut self, sent: &Bound<'_, PyAny>) -> PyResult<()> {
+        let sent = crate::tpm::core::py::per_facet(sent, "sent")?;
+        let w: Vec<f32> = sent.iter().map(|&v| v as f32).collect();
+        self.inner.push(&w).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each facet sends out made from the bodies' `GpuStepper`s, in the
+    /// order of the facets, added up into the next slot: `albedo` and
+    /// `emissivity` one a body, each a number or one a facet.
+    fn push_steppers(&mut self, steppers: Vec<Bound<'_, GpuStepper>>, albedo: Vec<Bound<'_, PyAny>>, emissivity: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        if albedo.len() != steppers.len() || emissivity.len() != steppers.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{} albedos and {} emissivities for {} steppers: one a body",
+                albedo.len(),
+                emissivity.len(),
+                steppers.len()
+            )));
+        }
+        let s: Vec<PyRef<'_, GpuStepper>> = steppers.iter().map(|b| b.try_borrow()).collect::<Result<_, _>>()?;
+        let spread = |v: &Bound<'_, PyAny>, n: usize, name: &str| -> PyResult<Vec<f32>> {
+            Ok(crate::tpm::exchange::py::spread(v, n, name)?.into_iter().map(|x| x as f32).collect())
+        };
+        let mut a = Vec::with_capacity(s.len());
+        let mut e = Vec::with_capacity(s.len());
+        for (k, stepper) in s.iter().enumerate() {
+            let n = stepper.inner.dim().1;
+            a.push(spread(&albedo[k], n, "albedo")?);
+            e.push(spread(&emissivity[k], n, "emissivity")?);
+        }
+        let bodies: Vec<crate::tpm::gpu_forces::StepperBody<'_>> =
+            s.iter().zip(a.iter().zip(&e)).map(|(s, (a, e))| crate::tpm::gpu_forces::StepperBody { stepper: &s.inner, albedo: a, emissivity: e }).collect();
+        self.inner.push_steppers(&bodies).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// What each facet sends out read where `exchange`'s last run left its
+    /// radiosities (`exchange` or `absorbed`), added up into the next slot.
+    fn push_exchange(&mut self, exchange: PyRef<'_, GpuExchange>) -> PyResult<()> {
+        self.inner.push_exchange(&exchange.inner).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// `(force, torque)`: the steps added since the last `read`, `(steps,
+    /// bodies, 3)` each (N, N m). The slots are then free.
+    #[allow(clippy::type_complexity)]
+    fn read<'py>(&mut self, py: Python<'py>) -> PyResult<(Bound<'py, numpy::PyArray3<f64>>, Bound<'py, numpy::PyArray3<f64>>)> {
+        let got = self.inner.read().map_err(crate::tpm::core::py::value_error)?;
+        let (steps, bodies) = (got.len(), self.inner.bodies());
+        let force = ndarray::Array3::from_shape_fn((steps, bodies, 3), |(s, b, k)| got[s][b].force[k]);
+        let torque = ndarray::Array3::from_shape_fn((steps, bodies, 3), |(s, b, k)| got[s][b].torque[k]);
+        Ok((force.into_pyarray(py), torque.into_pyarray(py)))
+    }
+
+    /// The slots holding a step not read back yet.
+    #[getter]
+    fn used(&self) -> usize {
+        self.inner.used()
+    }
+
+    #[getter]
+    fn slots(&self) -> usize {
+        self.inner.slots()
+    }
+
+    #[getter]
+    fn facets(&self) -> usize {
+        self.inner.facets()
+    }
+
+    #[getter]
+    fn bodies(&self) -> usize {
+        self.inner.bodies()
     }
 }

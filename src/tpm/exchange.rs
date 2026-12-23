@@ -405,13 +405,13 @@ impl Facet {
 
 /// `f` for each of `0..n`, on every core where there are threads to have.
 #[cfg(not(target_arch = "wasm32"))]
-fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+pub(super) fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
     use rayon::prelude::*;
     (0..n).into_par_iter().map(f).collect()
 }
 
 #[cfg(target_arch = "wasm32")]
-fn each<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
+pub(super) fn each<T>(n: usize, f: impl Fn(usize) -> T) -> Vec<T> {
     (0..n).map(f).collect()
 }
 
@@ -504,6 +504,52 @@ pub fn absorbed_with(
     Ok(Absorbed { scattered, thermal, scattered_bounces, thermal_bounces })
 }
 
+/// What every facet sends out, in W/m2, and the passes each series took: its radiosities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leaving {
+    /// The sunlight it scatters, what falls on it directly and what the other facets send it: `J_i` in sunlight.
+    pub scattered: Vec<Float>,
+    /// Its thermal radiation, what it emits and what it reflects of the others': `J_i` in the thermal range.
+    pub thermal: Vec<Float>,
+    pub scattered_bounces: usize,
+    pub thermal_bounces: usize,
+}
+
+/// What every facet sends out: the radiosities that `absorbed_with` solves for, with the same arguments. Their
+/// momentum is what pushes a body (`forces::Recoil`). With no view factors to speak of (a convex body), they are
+/// `A(i) S` and `e sigma T^4`.
+pub fn leaving_with(
+    factors: &ViewFactors,
+    albedo: &[Float],
+    emissivity: &[Float],
+    incident: Option<&[Float]>,
+    incident_albedo: Option<&[Float]>,
+    temperature: Option<&[Float]>,
+    bounces: Bounces,
+) -> Result<Leaving> {
+    let n = factors.rows();
+    check(factors, albedo, emissivity, incident, temperature, bounces)?;
+    check_incident_albedo(incident_albedo, n)?;
+
+    let part = |source: Option<Vec<f64>>, reflects: &[f64], name: &str| -> Result<(Vec<Float>, usize)> {
+        let Some(source) = source else { return Ok((vec![0.0; n], 0)) };
+        let (radiosity, passes) = radiosity(factors, &source, reflects, bounces, name)?;
+        Ok((radiosity.iter().map(|&j| j as Float).collect(), passes))
+    };
+    let wide = |v: &[Float]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+    let (a, e) = (wide(albedo), wide(emissivity));
+    let direct = incident_albedo.map(wide).unwrap_or_else(|| a.clone());
+    let (scattered, scattered_bounces) =
+        part(incident.map(|s| s.iter().zip(&direct).map(|(&s, a)| a * s as f64).collect()), &a, "scattered sunlight")?;
+    let reflects: Vec<f64> = e.iter().map(|e| 1.0 - e).collect();
+    let (thermal, thermal_bounces) = part(
+        temperature.map(|t| t.iter().zip(&e).map(|(&t, e)| e * STEFAN_BOLTZMANN as f64 * (t as f64).powi(4)).collect()),
+        &reflects,
+        "thermal radiation",
+    )?;
+    Ok(Leaving { scattered, thermal, scattered_bounces, thermal_bounces })
+}
+
 /// An albedo for the direct sunlight: one a facet, from 0 to 1.
 pub(super) fn check_incident_albedo(incident_albedo: Option<&[Float]>, n: usize) -> Result<()> {
     let Some(v) = incident_albedo else { return Ok(()) };
@@ -558,7 +604,7 @@ pub(super) fn check(
 }
 
 /// `J = source + reflects F J`, by substitution, and the passes it took (1 for the source alone).
-fn radiosity(factors: &ViewFactors, source: &[f64], reflects: &[f64], bounces: Bounces, name: &str) -> Result<(Vec<f64>, usize)> {
+pub(super) fn radiosity(factors: &ViewFactors, source: &[f64], reflects: &[f64], bounces: Bounces, name: &str) -> Result<(Vec<f64>, usize)> {
     let scale = source.iter().fold(0.0_f64, |m, &s| m.max(s));
     let mut j = source.to_vec();
     let mut passes = 1;
@@ -779,10 +825,78 @@ pub(crate) mod py {
     /// incidence (`albedo_incidence`), `core.albedo_at(cosi, prop)`. The
     /// facet then scatters to the others what `core.insolation` says it
     /// does not absorb, and the two add up to the sunlight it receives.
+    ///
+    /// `scattering`, an `exchange.Scattering`: the sunlight's first
+    /// scattering by its law (Lommel–Seeliger's or Hapke's in place of
+    /// Lambert's), `sun` then the direction of the Sun in the triangles'
+    /// frame and `albedo` the law's albedo at normal incidence. The later
+    /// scatterings are Lambertian, as without it.
+    #[pyfunction]
+    #[pyo3(signature = (factors, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1.0e-6, incident_albedo=None, scattering=None, sun=None))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn absorbed<'py>(
+        py: Python<'py>,
+        factors: PyRef<'py, ViewFactors>,
+        albedo: &Bound<'py, PyAny>,
+        emissivity: &Bound<'py, PyAny>,
+        incident: Option<&Bound<'py, PyAny>>,
+        temperature: Option<&Bound<'py, PyAny>>,
+        bounces: usize,
+        tolerance: Float,
+        incident_albedo: Option<&Bound<'py, PyAny>>,
+        scattering: Option<PyRef<'py, super::super::directional::py::Scattering>>,
+        sun: Option<[f64; 3]>,
+    ) -> PyResult<(Bound<'py, PyArray1<Float>>, Bound<'py, PyArray1<Float>>)> {
+        let n = factors.inner.rows();
+        let albedo = spread(albedo, n, "albedo")?;
+        let emissivity = spread(emissivity, n, "emissivity")?;
+        let incident = incident.map(|v| per_facet(v, "incident")).transpose()?;
+        let incident_albedo = incident_albedo.map(|v| spread(v, n, "incident_albedo")).transpose()?;
+        let temperature = temperature.map(|v| per_facet(v, "temperature")).transpose()?;
+        let bounces = Bounces { most: bounces, tolerance };
+        let got = match scattering {
+            Some(sc) => {
+                let Some(sun) = sun else {
+                    return Err(pyo3::exceptions::PyValueError::new_err("a scattering law needs the direction of the Sun: sun=(x, y, z)"));
+                };
+                super::super::directional::absorbed(
+                    &factors.inner,
+                    &albedo,
+                    &emissivity,
+                    incident.as_ref().map(|v| v.as_slice().unwrap()),
+                    incident_albedo.as_deref(),
+                    temperature.as_ref().map(|v| v.as_slice().unwrap()),
+                    glam::DVec3::from_array(sun),
+                    &sc.inner,
+                    bounces,
+                )
+            }
+            None => super::absorbed_with(
+                &factors.inner,
+                &albedo,
+                &emissivity,
+                incident.as_ref().map(|v| v.as_slice().unwrap()),
+                incident_albedo.as_deref(),
+                temperature.as_ref().map(|v| v.as_slice().unwrap()),
+                bounces,
+            ),
+        }
+        .map_err(value_error)?;
+        Ok((got.scattered.to_pyarray(py), got.thermal.to_pyarray(py)))
+    }
+
+    /// What every facet sends out, in W/m2: the sunlight it scatters and its
+    /// thermal radiation, emitted and reflected (its radiosities), with the
+    /// arguments of `absorbed`. These are what pushes the body:
+    ///
+    /// ```python
+    /// scattered, thermal = exchange.leaving(vf, albedo, emissivity, incident=s, temperature=t)
+    /// force, torque = recoil.apply(scattered + thermal)
+    /// ```
     #[pyfunction]
     #[pyo3(signature = (factors, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1.0e-6, incident_albedo=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn absorbed<'py>(
+    pub fn leaving<'py>(
         py: Python<'py>,
         factors: PyRef<'py, ViewFactors>,
         albedo: &Bound<'py, PyAny>,
@@ -799,7 +913,7 @@ pub(crate) mod py {
         let incident = incident.map(|v| per_facet(v, "incident")).transpose()?;
         let incident_albedo = incident_albedo.map(|v| spread(v, n, "incident_albedo")).transpose()?;
         let temperature = temperature.map(|v| per_facet(v, "temperature")).transpose()?;
-        let got = super::absorbed_with(
+        let got = super::leaving_with(
             &factors.inner,
             &albedo,
             &emissivity,

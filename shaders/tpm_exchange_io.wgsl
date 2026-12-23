@@ -18,7 +18,8 @@ struct Io {
     craters: u32,
     // 1: what a facet scatters of the direct sunlight is `incident - flux`.
     from_incident: u32,
-    _p1: u32,
+    // 1: the first scattering is by a law, which takes the sunlight falling on the facet itself, `incident`.
+    law: u32,
     _p2: u32,
 };
 
@@ -48,7 +49,9 @@ fn gather_counted(gid: vec3<u32>) -> bool {
     let k = io.offset + f;
     let a = props[2u * k];
     var scattered = 0.0;
-    if (io.from_incident == 1u) {
+    if (io.law == 1u) {
+        scattered = incident[f];
+    } else if (io.from_incident == 1u) {
         scattered = max(incident[f] - flux[f], 0.0);
     } else if (a < 1.0) {
         scattered = a * (flux[f] / (1.0 - a));

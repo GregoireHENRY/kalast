@@ -217,6 +217,9 @@ impl std::fmt::Debug for Properties {
         if self.laws.lommel_seeliger {
             write!(f, ", albedo_lommel_seeliger=True")?;
         }
+        if self.laws.hapke {
+            write!(f, ", albedo_hapke=True")?;
+        }
         if self.laws.albedo != [0.0, 0.0] {
             write!(f, ", albedo_incidence=({}, {})", self.laws.albedo[0], self.laws.albedo[1])?;
         }

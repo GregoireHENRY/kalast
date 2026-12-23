@@ -66,7 +66,31 @@ class ViewFactors:
         """`sum_j F_ij x_j` for every row."""
         ...
 
-def absorbed(factors: object, albedo: object, emissivity: object, incident: object | None = ..., temperature: object | None = ..., bounces: int = ..., tolerance: float = ..., incident_albedo: object | None = ...) -> tuple[numpy.ndarray, numpy.ndarray]:
+class Scattering:
+    """The sunlight's first scattering between facets by a reflectance law,
+    for `exchange.absorbed(..., scattering=sc, sun=s)`: Lommel–Seeliger's
+    or Hapke's in place of Lambert's.
+
+    ```python
+    sc = exchange.Scattering(triangles, "lommel-seeliger")          # (n, 3, 3), every body's in one frame
+    sc = exchange.Scattering(triangles, "hapke", bodies=[(0, n1), (n1, n2)], directions=64)
+    ```
+
+    `law` is "lommel-seeliger", "hapke" or "lambert" (the exchange as it
+    is), as kalast's albedo laws (`albedo_lommel_seeliger`,
+    `albedo_hapke`) have them, its albedo at normal incidence the
+    exchange's `albedo`. What each facet's own body catches of what it
+    scatters is counted by `directions` rays from each of four points on
+    it, at their heights over the facet; what one body sends the other is
+    taken along the line between the facets' centres.
+    """
+    def __init__(self, triangles: object, law: str, bodies: Sequence[tuple[int, int]] | None = ..., directions: int = ...) -> None:
+        ...
+    law: str
+    """"lambert", "lommel-seeliger" or "hapke"."""
+    facets: int
+
+def absorbed(factors: object, albedo: object, emissivity: object, incident: object | None = ..., temperature: object | None = ..., bounces: int = ..., tolerance: float = ..., incident_albedo: object | None = ..., scattering: object | None = ..., sun: Sequence[float] | numpy.ndarray | None = ...) -> tuple[numpy.ndarray, numpy.ndarray]:
     """What every facet absorbs from the others (W/m2): the sunlight they
     scatter and their thermal radiation, with the reflections.
 
@@ -92,6 +116,23 @@ def absorbed(factors: object, albedo: object, emissivity: object, incident: obje
     incidence (`albedo_incidence`), `core.albedo_at(cosi, prop)`. The
     facet then scatters to the others what `core.insolation` says it
     does not absorb, and the two add up to the sunlight it receives.
+
+    `scattering`, an `exchange.Scattering`: the sunlight's first
+    scattering by its law (Lommel–Seeliger's or Hapke's in place of
+    Lambert's), `sun` then the direction of the Sun in the triangles'
+    frame and `albedo` the law's albedo at normal incidence. The later
+    scatterings are Lambertian, as without it.
+    """
+    ...
+def leaving(factors: object, albedo: object, emissivity: object, incident: object | None = ..., temperature: object | None = ..., bounces: int = ..., tolerance: float = ..., incident_albedo: object | None = ...) -> tuple[numpy.ndarray, numpy.ndarray]:
+    """What every facet sends out, in W/m2: the sunlight it scatters and its
+    thermal radiation, emitted and reflected (its radiosities), with the
+    arguments of `absorbed`. These are what pushes the body:
+
+    ```python
+    scattered, thermal = exchange.leaving(vf, albedo, emissivity, incident=s, temperature=t)
+    force, torque = recoil.apply(scattered + thermal)
+    ```
     """
     ...
 

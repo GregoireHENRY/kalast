@@ -688,7 +688,11 @@ pub(crate) mod py {
     #[allow(clippy::too_many_arguments)]
     pub fn surface_newton(temperature: &Bound<'_, PyAny>, flux: &Bound<'_, PyAny>, se: &Bound<'_, PyAny>, conductivity: &Bound<'_, PyAny>, twodz: f64, max_iter: usize, threshold: f64) -> PyResult<()> {
         let (flux, se, k) = (floats(flux)?, floats(se)?, floats(conductivity)?);
-        if let Ok(mut a) = temperature.extract::<PyReadwriteArray2<'_, f64>>() {
+        // In place only when C-ordered: rust-numpy's slice takes a Fortran-ordered array too, in its memory's order,
+        // which read as rows of `nodes` scrambles the columns (a DataFrame's `to_numpy()` is one). Else a copy.
+        if let Ok(mut a) = temperature.extract::<PyReadwriteArray2<'_, f64>>()
+            && a.is_c_contiguous()
+        {
             let nodes = a.shape()[1];
             if let Ok(t) = a.as_slice_mut() {
                 return super::surface_newton(t, nodes, &flux, &se, &k, twodz, max_iter, threshold).map_err(value_error);
@@ -713,7 +717,11 @@ pub(crate) mod py {
     pub fn conduction_step(temperature: &Bound<'_, PyAny>, diffusivity: &Bound<'_, PyAny>, lo: &Bound<'_, PyAny>, hi: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
         let (d, lo) = (floats(diffusivity)?, floats(lo)?);
         let hi = hi.map(floats).transpose()?;
-        if let Ok(mut a) = temperature.extract::<PyReadwriteArray2<'_, f64>>() {
+        // In place only when C-ordered: rust-numpy's slice takes a Fortran-ordered array too, in its memory's order,
+        // which read as rows of `nodes` scrambles the columns (a DataFrame's `to_numpy()` is one). Else a copy.
+        if let Ok(mut a) = temperature.extract::<PyReadwriteArray2<'_, f64>>()
+            && a.is_c_contiguous()
+        {
             let nodes = a.shape()[1];
             if let Ok(t) = a.as_slice_mut() {
                 return super::conduction_step(t, nodes, &d, &lo, hi.as_deref()).map_err(value_error);

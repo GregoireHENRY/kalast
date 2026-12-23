@@ -21,7 +21,9 @@ struct Sun {
     // 1 for the Lommel-Seeliger law's albedo instead (`Laws::lommel_seeliger`):
     // `A(i) = A0 (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`.
     lommel_seeliger: f32,
-    _pad1: f32,
+    // 1 for Hapke's albedo instead (`Laws::hapke`):
+    // `A(i) = A0 (1 + 2 g) / (1 + 2 g mu)`, `g = (1 - A0) / (1 + 2 A0)`.
+    hapke: f32,
 };
 
 @group(0) @binding(0) var<uniform> sun: Sun;
@@ -63,6 +65,10 @@ fn insolation_counted(gid: vec3<u32>) -> bool {
             r = 1.0 - cosi * log(1.0 + 1.0 / cosi);
         }
         absorbs = max(1.0 - min((1.0 - absorbs) * r / 0.30685281944005469, 1.0), 0.0);
+    } else if (sun.hapke != 0.0) {
+        let a0 = 1.0 - absorbs;
+        let g = (1.0 - a0) / (1.0 + 2.0 * a0);
+        absorbs = max(1.0 - min(a0 * (1.0 + 2.0 * g) / (1.0 + 2.0 * g * cosi), 1.0), 0.0);
     } else if (sun.albedo_a != 0.0 || sun.albedo_b != 0.0) {
         let i = acos(clamp(cosi, 0.0, 1.0));
         let x = i / 0.78539816339744831;

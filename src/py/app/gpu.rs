@@ -22,9 +22,9 @@ impl InstanceInput {
         let mut instance = crate::app::gpu::InstanceInput::default();
 
         if let Some(mat) = mat {
-            unsafe {
-                instance.mat = Mat4::from_cols_slice(mat.as_slice().unwrap()).transpose();
-            }
+            // Row by row whatever the memory's order: the slice took a Fortran-ordered matrix (`m.T`) in its memory's.
+            let m: Vec<Float> = mat.readonly().as_array().iter().copied().collect();
+            instance.mat = Mat4::from_cols_slice(&m).transpose();
 
             instance.compute_normal();
         }

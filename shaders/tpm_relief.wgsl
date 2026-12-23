@@ -42,7 +42,8 @@ struct Params {
     reflected: u32,
     // Layers of a column in the stepper's temperatures: column `c`'s surface is `temperatures[c * layers]`.
     layers: u32,
-    _pad0: u32,
+    // 1 for Hapke's albedo (`core::Laws::hapke`), when `lommel_seeliger` is 0.
+    hapke: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -129,6 +130,10 @@ fn albedo_at(a0: f32, cosi: f32) -> f32 {
             r = 1.0 - mu * log(1.0 + 1.0 / mu);
         }
         return min(a0 * r / 0.30685281944005469, 1.0);
+    }
+    if (p.hapke == 1u) {
+        let g = (1.0 - a0) / (1.0 + 2.0 * a0);
+        return min(a0 * (1.0 + 2.0 * g) / (1.0 + 2.0 * g * mu), 1.0);
     }
     if (p.albedo_a == 0.0 && p.albedo_b == 0.0) {
         return a0;

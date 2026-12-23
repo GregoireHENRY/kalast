@@ -4,7 +4,7 @@
 
 import numpy  # noqa: F401
 import os  # noqa: F401
-from typing import Any, Sequence
+from typing import Sequence
 from kalast.tpm.core import Ground
 from kalast.tpm.properties import Properties
 
@@ -128,9 +128,188 @@ class CraterColumns:
         """
         ...
 
-Relief: Any
-ReliefColumns: Any
-ReliefProfiles: Any
+class Relief:
+    """A random relief of triangles: the rough surface of Senshu et al. (2022), which Shimaki et al. (2020)
+    fitted to Ryugu as their TPM2.
+
+    ```python
+    from kalast.tpm import roughness
+
+    relief = roughness.Relief(sigma=0.4, level=2, divisions=2, seed=0)   # their reference case
+    relief.compute_views()                       # the view factors between its triangles, by rays
+    relief.rms_slope_deg                         # its rms slope, as kalast quotes it for craters
+    ```
+
+    A flat patch of 32 x 32 x 2 equilateral triangles of unit side: the vertices of the lattice of side
+    `2**level` are moved up or down at random, then each triangle is cut into four and the middles of its
+    edges moved from the middle of their ends likewise, `divisions` times. A move's spread at a level of side
+    `l` is `sigma l` (`spread="deviation"`), or its variance `sigma l` (`spread="variance"`). The relief
+    repeats itself across the plane (`periodic`), or is the bare patch as the papers drew it. The horizons
+    of `samples` points of each triangle (1, 4, 16 or 64) are kept in `azimuths` azimuths, for its shadows
+    and what an observer sees of it.
+    """
+    def __init__(self, sigma: float = ..., level: int = ..., divisions: int = ..., seed: int = ..., spread: str = ..., periodic: bool = ..., samples: int = ..., azimuths: int = ...) -> None:
+        ...
+    @staticmethod
+    def from_heights(heights: numpy.ndarray, spacing: float = ..., periodic: bool = ..., samples: int = ..., azimuths: int = ...) -> Relief:
+        """A relief from the heights of its lattice's vertices, `(n, n)`, `heights[j, i]` at `x = (i + j / 2)
+        spacing`, `y = (sqrt(3) / 2) j spacing`; repeating (`periodic`) or bare.
+        """
+        ...
+    triangles: int
+    """How many triangles."""
+    side: int
+    """Vertices along a side of the lattice."""
+    spacing: float
+    """The triangles' side, in the unit triangle's."""
+    periodic: bool
+    samples: int
+    azimuths: int
+    heights: numpy.ndarray
+    """The vertices' heights, `(n, n)`, `[j, i]`."""
+    corners: numpy.ndarray
+    """The triangles' corners, `(triangles, 3, 3)`, in the plane and up."""
+    normals: numpy.ndarray
+    """The triangles' normals, `(triangles, 3)`."""
+    areas: numpy.ndarray
+    """The triangles' areas."""
+    centroids: numpy.ndarray
+    """The triangles' centroids, `(triangles, 3)`."""
+    slopes_deg: numpy.ndarray
+    """Each triangle's slope (degrees)."""
+    rms_slope_deg: float
+    """The rms slope (degrees) as kalast quotes it for craters (`rms_slope_deg`): the slope angles' mean
+    square, each triangle weighted by the area it covers on the plane.
+    """
+    area_ratio: float
+    """The relief's surface over the plane's."""
+    def compute_views(self, method: str = ..., rays: int = ...) -> None:
+        """The view factors between the triangles: by rays over each triangle's hemisphere, `rays` a triangle
+        (`method="rays"`, made reciprocal, the rest to the sky), or by Senshu et al.'s factor between
+        centroids where the line between them is clear (`method="disc"`, no sky).
+        """
+        ...
+    def view_factors(self) -> tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray, numpy.ndarray] | None:
+        """The view factors, row by row: `(start, index, factor, sky)`, triangle `k` sending `factor[start[k]:
+        start[k + 1]]` of what it radiates to the triangles `index[...]` and `sky[k]` out. `None` before
+        `compute_views`.
+        """
+        ...
+    def lit(self, direction: object, exact: bool = ...) -> numpy.ndarray:
+        """Each triangle's share of its points that the direction (the relief's frame, `z` up) reaches past the
+        relief: lit by the Sun there, or in view of an observer. From the horizons' table, or by rays
+        marched at the very azimuth (`exact`).
+        """
+        ...
+    def reflectance_ratio(self, sun: object, observer: object) -> float:
+        """What the relief sends back of sunlight from `sun` toward `observer` (its frame), over a flat
+        surface's, both by the Lommel-Seeliger law: Senshu et al.'s bulk reflectance (their figure 12).
+        """
+        ...
+
+class ReliefColumns:
+    """Roughness in the boundary condition: a `Relief` under each facet, its triangles each with a column of
+    layers (Senshu et al. 2022).
+
+    ```python
+    from kalast.tpm import core, roughness
+
+    relief = roughness.Relief(sigma=0.4)
+    relief.compute_views()
+    rough = roughness.ReliefColumns(normals, relief, density=1.0)            # kalast's physics
+    t = core.columns(layers, facets, t0)                                     # the facets' flat parts
+    tr = core.columns(layers, rough.columns, t0)                             # the reliefs' triangles
+    for _ in range(steps):
+        stepper.step(t, (1 - albedo) * flux * cosi * lit, prop, dt, dz)
+        stepper_r.step(tr, rough.absorbed(sun, flux, tr[0], prop, lit=lit), rough.ground(prop), dt, dz)
+    seen = rough.radiance(observer, t[0], tr[0], prop, wavelength=10e-6)
+    ```
+
+    `physics="kalast"`: the thermal radiation between the triangles to every order, the sunlight they
+    scatter, and what they reflect in what an observer sees. `physics="senshu"`: theirs, what the others emit
+    absorbed once and nothing scattered (with `relief.compute_views(method="disc")` and the material's
+    `albedo_lommel_seeliger`, their model whole). `thermal` (`"all"`, `"one"`, `"none"`), `scattered` and
+    `reflected` change one of them. Triangle `k` of facet `f` is column `f * elements + k`.
+    """
+    def __init__(self, normals: object, relief: object, density: float = ..., physics: str = ..., thermal: str | None = ..., scattered: bool | None = ..., reflected: bool | None = ...) -> None:
+        ...
+    elements: int
+    """Triangles a relief."""
+    facets: int
+    columns: int
+    """The triangles' columns, `facets * elements`."""
+    density: float
+    """The share of each facet the relief covers: it weighs what an observer sees."""
+    thermal: str
+    """How far the thermal radiation is followed between the triangles: `"all"`, `"one"` or `"none"`."""
+    scattered: bool
+    """Whether the sunlight the triangles scatter reaches the others."""
+    reflected: bool
+    """Whether what the triangles reflect is in what an observer sees."""
+    frames: numpy.ndarray
+    """Each facet's frame in the body's, `(facets, 3, 3)`: two directions in its plane, then its normal."""
+    def ground(self, prop: Properties | Ground) -> object:
+        """The ground of the triangles' columns, from the facets': a `Ground` of `columns` columns, each facet's
+        column for each of its triangles, or `prop` itself for one `Properties`.
+        """
+        ...
+    def absorbed(self, sun: object, flux: float, temperature: object, prop: Properties | Ground, lit: object | None = ..., scattered: object | None = ..., thermal: object | None = ...) -> numpy.ndarray:
+        """What each triangle absorbs (W/m2), `(columns,)`: the sunlight `flux` (W/m2 at the body) from the
+        direction `sun` (the body's frame) where the relief does not shadow it, by the material's albedo and
+        its law, and what the relief scatters and emits; `temperature` the triangles' surface temperatures (K,
+        `(columns,)`); `lit` each facet's lit fraction; `scattered` and `thermal` what other facets send to
+        each facet, as `exchange.absorbed` gives it.
+        """
+        ...
+    def equilibrium(self, sun: object, flux: float, prop: Properties | Ground, lit: object | None = ..., scattered: object | None = ..., thermal: object | None = ...) -> tuple[numpy.ndarray, numpy.ndarray]:
+        """The temperatures without conduction (K): `(flat, elements)`, each facet's flat part `(facets,)` and
+        each triangle `(columns,)` at the balance of what it absorbs and radiates. `absorbed`'s inputs.
+        """
+        ...
+    def radiance(self, observer: object, surface: object, temperature: object, prop: Properties | Ground, wavelength: float | None = ..., band: object | None = ...) -> numpy.ndarray:
+        """What each facet sends toward the observer in the direction `observer` (the body's frame), per unit of
+        its area, `(facets,)`: `(1 - density)` of its flat part's `e B(T) cos(e)` and `density` of its
+        relief's, the mean radiance of what is seen of the relief times the facet's projection. At
+        `wavelength` (m), in a `radiance.Band` (`band`), or over all wavelengths. `surface` the flat parts'
+        temperatures (K, `(facets,)`), `temperature` the triangles' (`(columns,)`).
+        """
+        ...
+
+class ReliefProfiles:
+    """A `Relief` stepped through a day at each of a set of latitudes, and what a facet of any shape shows by
+    the latitude and the local time of its normal: the way Shimaki et al. (2020) used Senshu et al.'s model
+    on Ryugu (TPM2).
+
+    ```python
+    profiles = roughness.ReliefProfiles(relief, latitudes_deg, prop, suns, flux, period,
+                                        rotations=10, layers=100, dz=dz, physics="senshu")
+    seen = profiles.radiance(normals, sun, observer, band=band)     # per unit area, (facets,)
+    ```
+
+    The relief covers each reference facet, a facet of a sphere at that latitude and the longitude 0, the
+    spin about the body's `z`; `suns` the Sun's direction in the body's frame at equal steps over one turn
+    of `period` seconds, at `flux` W/m2; `rotations` turns by `scheme` through `layers` layers `dz` apart of
+    one material `prop`, from `t0` K. The last turn is kept. A facet's normal gives its latitude and its
+    local time; the shadows the body casts on it, and its own history, are not in it.
+    """
+    def __init__(self, relief: object, latitudes_deg: Sequence[float] | numpy.ndarray, prop: object, suns: object, flux: float, period: float, rotations: int = ..., layers: int = ..., dz: float = ..., scheme: str = ..., physics: str = ..., thermal: str | None = ..., scattered: bool | None = ..., reflected: bool | None = ..., t0: float = ...) -> None:
+        ...
+    latitudes_deg: list[float]
+    """The latitudes (degrees)."""
+    steps: int
+    """Steps kept, a turn."""
+    elements: int
+    """Triangles a relief."""
+    temperatures: numpy.ndarray
+    """The triangles' surfaces through the last turn (K), `(latitudes, steps, triangles)`."""
+    def radiance(self, normals: object, sun: object, observer: object, wavelength: float | None = ..., band: object | None = ...) -> numpy.ndarray:
+        """What each facet of normal `normals` (the body's frame) sends toward `observer` per unit of its area,
+        `(facets,)`, the Sun in the direction `sun` (the body's frame): the relief of its normal's latitude at
+        its normal's local time. `observer` one direction, or one a facet `(facets, 3)` for an observer near
+        the body. At `wavelength` (m), in a `radiance.Band` (`band`), or over all wavelengths.
+        """
+        ...
+
 def coverage_for_rms_slope_deg(rms_deg: float, opening_deg: float) -> float | None:
     """Coverage needed for a given RMS slope (deg) at a crater opening angle
     (deg). `None` when that slope is out of reach at any coverage.

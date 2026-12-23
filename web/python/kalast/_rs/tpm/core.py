@@ -6,7 +6,7 @@ import numpy
 from pyodide.ffi import to_js
 
 from kalast._rs._page import (
-    Properties, _b, _call, _dec, _drop, _f32, _fn, _g, _Kept, _Obj, _per_facet, _shaped, _temperatures, _token,
+    _DESKTOP, Properties, _b, _call, _dec, _drop, _f32, _fn, _g, _Kept, _Obj, _per_facet, _shaped, _temperatures, _token,
 )
 
 def stability(d, dt, dx2):
@@ -220,7 +220,25 @@ def _prop(prop):
     return _body(prop)
 
 
-def solar_bc(t, dau, cosi, prop, dz) -> None:
+class SolarConstant:
+    """The solar constant through time (the solar cycle): not in the browser
+    yet, where the sunlight keeps kalast's 1361 W/m2."""
+
+    @staticmethod
+    def fixed(*args, **kwargs):
+        raise NotImplementedError(f"kalast._rs.tpm.core.SolarConstant is not in the browser yet: {_DESKTOP}")
+
+    series = cycle = fixed
+
+
+def _one_sun(solar_constant):
+    """The solar constant given to a step: the page's engine has kalast's own only."""
+    if solar_constant is not None:
+        raise NotImplementedError(f"a solar constant other than kalast's is not in the browser yet: {_DESKTOP}")
+
+
+def solar_bc(t, dau, cosi, prop, dz, solar_constant=None) -> None:
+    _one_sun(solar_constant)
     _temperatures(t)
     cosi = to_js(numpy.ascontiguousarray(cosi, dtype=numpy.float32).ravel())
     if isinstance(prop, Ground):
@@ -252,9 +270,10 @@ def flux_bc(t, flux, prop, dz) -> None:
     _call(_g.step, t, "flux_bc", t.shape[0], flux, _prop(prop), float(dz))
 
 
-def insolation(dau, cosi, prop, lit=None):
+def insolation(dau, cosi, prop, lit=None, solar_constant=None):
     """What each facet absorbs of the direct sunlight (W/m2): `S (1 - A(i))
     max(cos i, 0) lit / dau**2`."""
+    _one_sun(solar_constant)
     cosi = _per_facet(cosi, "cosi")
     lit = None if lit is None else _per_facet(lit, "lit")
     return _fn("insolation", float(dau), cosi, _prop(prop), lit)

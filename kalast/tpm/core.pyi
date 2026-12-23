@@ -7,6 +7,47 @@ import os  # noqa: F401
 from typing import Sequence
 from kalast.tpm.properties import Properties
 
+class SolarConstant:
+    """The solar constant (W/m2 at 1 au) through time, for a run that
+    follows the solar cycle: the total solar irradiance rises by 1 to 2
+    W/m2 from a minimum of the cycle to a maximum, about 0.1 per cent
+    (Dewitte & Nevens 2016), which kalast leaves out unless given this.
+    `at(epoch)` gives a step's value, for `insolation(...,
+    solar_constant=)`, `solar_bc(..., solar_constant=)` and
+    `GpuStepper.solar_constant`. Epochs in seconds, on the scale of the
+    run's steps (ephemeris time past J2000 with SPICE kernels).
+
+    ```python
+    sc = core.SolarConstant.series(epochs, values)          # a measured series, read linearly
+    sc = core.SolarConstant.cycle(1361.4, 0.6, 11 * YEAR, et_minimum)
+    gpu.solar_constant = sc.at(et)                          # each step
+    ```
+    """
+    @staticmethod
+    def fixed(value: float | None = ...) -> SolarConstant:
+        """One value at every epoch, finite and not negative:
+        `util.SOLAR_CONSTANT` without one.
+        """
+        ...
+    @staticmethod
+    def series(epochs: Sequence[float] | numpy.ndarray, values: Sequence[float] | numpy.ndarray) -> SolarConstant:
+        """A measured series: `values` (W/m2) at `epochs` (s), ascending, read
+        linearly between two epochs and held at the ends beyond them.
+        """
+        ...
+    @staticmethod
+    def cycle(mean: float, amplitude: float, period: float, minimum: float) -> SolarConstant:
+        """A cycle, `mean - amplitude cos(2 pi (epoch - minimum) / period)`:
+        `mean - amplitude` at the epoch `minimum` of a minimum, `mean +
+        amplitude` half a `period` (s) later.
+        """
+        ...
+    def at(self, epoch: float | numpy.ndarray) -> float | numpy.ndarray:
+        """The solar constant (W/m2 at 1 au) at `epoch` (s), or at each of an
+        array of epochs.
+        """
+        ...
+
 class Ground:
     """A body's thermal properties facet by facet and layer by layer, where
     one `Properties` for the body is not enough: a darker patch, bare rock
@@ -153,6 +194,14 @@ class Ground:
     sky: `A(i) = A0 (1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`, `mu = cos i`,
     `A0` being `albedo` (Senshu et al. 2022). In place of
     `albedo_incidence`; `False`, the default, for none.
+    """
+    albedo_hapke: bool
+    """Whether the albedo grows with the angle of incidence `i` as the
+    share of the sunlight a surface of isotropic scatterers sends back
+    to the sky in Hapke's model: `A(i) = A0 (1 + 2 g) / (1 + 2 g mu)`,
+    `g = (1 - A0) / (1 + 2 A0)`, `mu = cos i`, `A0` being `albedo`
+    (Hapke 2012). In place of `albedo_incidence`, and not with
+    `albedo_lommel_seeliger`; `False`, the default, for none.
     """
     def stability_maxdt(self, dz: float, s: float = ..., temperatures: tuple[float, float] | None = ...) -> float:
         """The largest stable time step (s) for layers `dz` (m) apart, over
@@ -348,7 +397,7 @@ def columns(layers: int, facets: int, t: numpy.ndarray | Sequence[float] | float
     facets)`, as numpy broadcasts.
     """
     ...
-def solar_bc(t: numpy.ndarray, dau: float, cosi: numpy.ndarray, prop: Properties | Ground, dz: float) -> None:
+def solar_bc(t: numpy.ndarray, dau: float, cosi: numpy.ndarray, prop: Properties | Ground, dz: float, solar_constant: float | None = ...) -> None:
     """The solar boundary condition, every facet at once: each surface
     temperature, `t[0]`, solved for the balance of the sunlight it
     absorbs, what it radiates, and what it conducts into the layers under
@@ -367,7 +416,9 @@ def solar_bc(t: numpy.ndarray, dau: float, cosi: numpy.ndarray, prop: Properties
     the Sun (AU); `cosi` a cosine of incidence per facet, as
     `sim.facet_incidence` gives them; `prop` the body's `Properties`, or a
     `Ground` for each facet's own albedo, emissivity and top-layer
-    conductivity; `dz` the thickness of a layer (m).
+    conductivity; `dz` the thickness of a layer (m); `solar_constant`
+    (W/m2 at 1 au) the step's, as `SolarConstant.at` gives it through the
+    solar cycle, or `None` for `util.SOLAR_CONSTANT`.
     """
     ...
 def flux_bc(t: numpy.ndarray, flux: numpy.ndarray, prop: Properties | Ground, dz: float) -> None:
@@ -393,7 +444,7 @@ def flux_bc(t: numpy.ndarray, flux: numpy.ndarray, prop: Properties | Ground, dz
     negative or not finite is an error.
     """
     ...
-def insolation(dau: float, cosi: numpy.ndarray, prop: Properties | Ground, lit: numpy.ndarray | None = ...) -> numpy.ndarray:
+def insolation(dau: float, cosi: numpy.ndarray, prop: Properties | Ground, lit: numpy.ndarray | None = ..., solar_constant: float | None = ...) -> numpy.ndarray:
     """What each facet absorbs of the direct sunlight (W/m2), `S (1 - A(i))
     max(cos i, 0) lit / dau**2`: `dau` the distance to the Sun (AU),
     `cosi` each facet's cosine of incidence, `lit` its lit share where
@@ -401,7 +452,9 @@ def insolation(dau: float, cosi: numpy.ndarray, prop: Properties | Ground, lit: 
     `Properties`, or a `Ground` for each facet's own) at that incidence,
     where `albedo_incidence` makes it change. What `solar_bc` balances,
     for a step that takes a flux: add to it what the surface receives
-    from others, then `flux_bc` or `Stepper.step`.
+    from others, then `flux_bc` or `Stepper.step`. `solar_constant` (W/m2
+    at 1 au) is the step's `S`, as `SolarConstant.at` gives it through
+    the solar cycle, or `None` for `util.SOLAR_CONSTANT`.
     """
     ...
 def albedo_at(cosi: numpy.ndarray, prop: Properties | Ground) -> numpy.ndarray:

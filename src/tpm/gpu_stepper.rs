@@ -82,7 +82,8 @@ struct Sun {
     albedo: [f32; 2],
     /// `Laws::lommel_seeliger`, 1 or 0.
     lommel_seeliger: f32,
-    _pad: f32,
+    /// `Laws::hapke`, 1 or 0.
+    hapke: f32,
 }
 
 /// What a ground gives the shader: three numbers a node, two a facet, its
@@ -124,7 +125,7 @@ impl Uploaded {
                     facet_props: vec![(sigma * prop.emissivity) as f32, (1.0 - prop.albedo) as f32],
                     facet_stride: 0,
                     // A material whose conduction follows laws comes as a ground: here only the albedo's.
-                    laws: Laws { albedo: prop.laws.albedo, lommel_seeliger: prop.laws.lommel_seeliger, ..Laws::NONE },
+                    laws: Laws { albedo: prop.laws.albedo, lommel_seeliger: prop.laws.lommel_seeliger, hapke: prop.laws.hapke, ..Laws::NONE },
                     euler_limit: super::core::stability_maxdt(prop.diffusivity, dz * dz, 0.5),
                 })
             }
@@ -225,6 +226,10 @@ pub struct GpuStepper {
     albedo_law: [f32; 2],
     /// `Laws::lommel_seeliger`, for the sunlight computed here.
     lommel_seeliger: bool,
+    /// `Laws::hapke`, for the sunlight computed here.
+    hapke: bool,
+    /// The solar constant (W/m2 at 1 au) of the sunlight computed here: `util::SOLAR_CONSTANT` until set.
+    solar_constant: f32,
     /// The step before's length, once BDF2 has taken one.
     before: Option<Float>,
 }
@@ -457,6 +462,8 @@ impl GpuStepper {
             lawful: !up.laws.is_constant(),
             albedo_law: up.laws.albedo.map(|v| v as f32),
             lommel_seeliger: up.laws.lommel_seeliger,
+            hapke: up.laws.hapke,
+            solar_constant: crate::util::SOLAR_CONSTANT as f32,
             before: None,
             ctx,
         })
@@ -566,6 +573,7 @@ impl GpuStepper {
         self.lawful = !up.laws.is_constant();
         self.albedo_law = up.laws.albedo.map(|v| v as f32);
         self.lommel_seeliger = up.laws.lommel_seeliger;
+        self.hapke = up.laws.hapke;
         Ok(())
     }
 
@@ -683,14 +691,14 @@ impl GpuStepper {
             0,
             bytemuck::bytes_of(&Sun {
                 pos: sun_pos,
-                constant: crate::util::SOLAR_CONSTANT as f32,
+                constant: self.solar_constant,
                 au,
                 n_facets: self.facets as u32,
                 stride: self.stride,
                 facet_stride: self.facet_stride,
                 albedo: self.albedo_law,
                 lommel_seeliger: self.lommel_seeliger as u32 as f32,
-                _pad: 0.0,
+                hapke: self.hapke as u32 as f32,
             }),
         );
         self.incident_current = true;
@@ -826,6 +834,28 @@ impl GpuStepper {
         self.lommel_seeliger
     }
 
+    /// Whether the sunlight computed here takes Hapke's albedo (`Laws::hapke`).
+    pub fn albedo_hapke(&self) -> bool {
+        self.hapke
+    }
+
+    /// The solar constant (W/m2 at 1 au) of the sunlight that `step_sun` and `insolate` compute:
+    /// `util::SOLAR_CONSTANT` until `set_solar_constant`.
+    pub fn solar_constant(&self) -> Float {
+        self.solar_constant as Float
+    }
+
+    /// The solar constant (W/m2 at 1 au) for the next `step_sun` or `insolate` and those after, as the CPU's
+    /// `core::insolation_with` and `solar_bc_with` take it: the solar cycle, read for each step from a
+    /// `SolarConstant`. Finite and not negative.
+    pub fn set_solar_constant(&mut self, s: Float) -> Result<()> {
+        if !(s >= 0.0 && s.is_finite()) {
+            bail!("the solar constant is {s} W/m2: it must be finite and not negative");
+        }
+        self.solar_constant = s as f32;
+        Ok(())
+    }
+
     /// The lit fraction of each facet, `set_lit`'s: for a pass on the same context that writes it (the
     /// renderer's shadows, `sim.shadows_into`).
     pub(crate) fn lit_buffer(&self) -> &wgpu::Buffer {
@@ -864,14 +894,14 @@ impl GpuStepper {
             0,
             bytemuck::bytes_of(&Sun {
                 pos: sun_pos,
-                constant: crate::util::SOLAR_CONSTANT as f32,
+                constant: self.solar_constant,
                 au,
                 n_facets: self.facets as u32,
                 stride: self.stride,
                 facet_stride: self.facet_stride,
                 albedo: self.albedo_law,
                 lommel_seeliger: self.lommel_seeliger as u32 as f32,
-                _pad: 0.0,
+                hapke: self.hapke as u32 as f32,
             }),
         );
         let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm stepper sunlight") });
@@ -1224,6 +1254,72 @@ mod tests {
         }
         let e = apart(&cpu, &on_gpu.download().unwrap());
         measured(&format!("the Lommel-Seeliger albedo in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
+        assert!(e < 5e-3, "{e} K");
+    }
+
+    /// Hapke's albedo in the GPU's sunlight, against the CPU's, as the Lommel-Seeliger law's above. Not on a
+    /// software adapter.
+    #[test]
+    fn the_hapke_albedo_on_the_gpu_is_the_cpus() {
+        let Some(ctx) = Context::with_functions_of_its_own() else { return };
+        let (layers, dz) = (20, 1.5e-3);
+        let mut prop = material(200.0);
+        prop.albedo = 0.07;
+        prop.laws.set_hapke(true).unwrap();
+        let au = crate::util::AU as f32;
+        let dau: Float = 1.0;
+        let tilts: [Float; 4] = [0.0, 0.6, 1.2, 1.5];
+        let normals: Vec<f32> = tilts.iter().flat_map(|t| [t.cos() as f32, t.sin() as f32, 0.0]).collect();
+        let cosi = Array1::from_shape_fn(4, |f| tilts[f].cos());
+        let flux = super::super::core::insolation(dau, cosi.view(), None, &prop).unwrap();
+        let unlawful = Array1::from_shape_fn(4, |f| radiation_sun(dau, cosi[f], prop.albedo));
+        assert!((flux[0] / unlawful[0] - 1.0).abs() < 1e-6 && flux[3] < unlawful[3], "{flux:?} against {unlawful:?}");
+        let dt = 8.0 * stability_maxdt(prop.diffusivity, dz * dz, 0.5);
+        let mut cpu = columns(layers, 4, 250.0);
+        let mut on_cpu = Stepper::new(Scheme::CrankNicolson);
+        let mut on_gpu = GpuStepper::new(ctx.clone(), layers, 4, dz, &prop, Scheme::CrankNicolson, Newton::default()).unwrap();
+        assert!(on_gpu.albedo_hapke() && !on_gpu.albedo_lommel_seeliger());
+        on_gpu.set_geometry(&[0.0; 12], &normals).unwrap();
+        on_gpu.upload(cpu.view()).unwrap();
+        for _ in 0..100 {
+            on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, 0.0).unwrap();
+            on_gpu.step_sun([dau as f32 * au, 0.0, 0.0], au, dt).unwrap();
+        }
+        let e = apart(&cpu, &on_gpu.download().unwrap());
+        measured(&format!("Hapke's albedo in the GPU's sunlight: within {e:.5} K of the CPU; surfaces at {:.1?} K", cpu.row(0).to_vec()));
+        assert!(e < 5e-3, "{e} K");
+    }
+
+    /// A solar constant other than kalast's, set on the GPU, against the CPU given the same: the sunlight of the
+    /// solar cycle, here exaggerated to 1.5 times so that it shows. Unset, the GPU's is kalast's constant.
+    #[test]
+    fn a_solar_constant_set_on_the_gpu_is_the_cpus() {
+        let Some(ctx) = device() else { return };
+        let (layers, dz) = (20, 1.5e-3);
+        let mut prop = material(200.0);
+        prop.albedo = 0.1;
+        let au = crate::util::AU as f32;
+        let dau: Float = 1.3;
+        let tilts: [Float; 4] = [0.0, 0.6, 1.2, 1.5];
+        let normals: Vec<f32> = tilts.iter().flat_map(|t| [t.cos() as f32, t.sin() as f32, 0.0]).collect();
+        let cosi = Array1::from_shape_fn(4, |f| tilts[f].cos());
+        let s = 1.5 * crate::util::SOLAR_CONSTANT;
+        let flux = super::super::core::insolation_with(s, dau, cosi.view(), None, &prop).unwrap();
+        let dt = 8.0 * stability_maxdt(prop.diffusivity, dz * dz, 0.5);
+        let mut cpu = columns(layers, 4, 250.0);
+        let mut on_cpu = Stepper::new(Scheme::CrankNicolson);
+        let mut on_gpu = GpuStepper::new(ctx.clone(), layers, 4, dz, &prop, Scheme::CrankNicolson, Newton::default()).unwrap();
+        assert_eq!(on_gpu.solar_constant(), crate::util::SOLAR_CONSTANT as f32 as Float);
+        assert!(on_gpu.set_solar_constant(-1.0).is_err() && on_gpu.set_solar_constant(Float::NAN).is_err());
+        on_gpu.set_solar_constant(s).unwrap();
+        on_gpu.set_geometry(&[0.0; 12], &normals).unwrap();
+        on_gpu.upload(cpu.view()).unwrap();
+        for _ in 0..100 {
+            on_cpu.step(cpu.view_mut(), Surface::Flux(flux.view()), &prop, dt, dz, 0.0).unwrap();
+            on_gpu.step_sun([(dau as f32) * au, 0.0, 0.0], au, dt).unwrap();
+        }
+        let e = apart(&cpu, &on_gpu.download().unwrap());
+        measured(&format!("a solar constant of {s} W/m2 on the GPU: within {e:.5} K of the CPU given the same; surfaces at {:.1?} K", cpu.row(0).to_vec()));
         assert!(e < 5e-3, "{e} K");
     }
 

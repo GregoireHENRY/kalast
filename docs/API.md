@@ -1672,10 +1672,11 @@ while app.running:
 | | |
 |---|---|
 | `columns(layers, facets, t)` | the temperatures, starting at `t` (K) -- one for the body, or one a facet, each column at its own: `t[0]` the surface, `t[-1]` the bottom, `t[:, i]` the ground under facet `i` -- of the float type kalast was built with, which the four below change in place |
-| `solar_bc(t, dau, cosi, prop, dz)` | each surface temperature solved for `S (1-A) max(cos i, 0) / dau^2 = e sigma T0^4 - k dT/dz`: the sunlight absorbed, radiated, and conducted into the column. `dau` in AU, `cosi` one per facet, `dz` the layer thickness (m) |
+| `solar_bc(t, dau, cosi, prop, dz, solar_constant=None)` | each surface temperature solved for `S (1-A) max(cos i, 0) / dau^2 = e sigma T0^4 - k dT/dz`: the sunlight absorbed, radiated, and conducted into the column. `dau` in AU, `cosi` one per facet, `dz` the layer thickness (m) |
 | `flux_bc(t, flux, prop, dz)` | the same balance from the flux each facet absorbs, `flux` in W/m2, one per facet: `Q = e sigma T0^4 - k dT/dz`. For what a surface absorbs besides the direct sunlight -- sunlight scattered by other surfaces, their thermal radiation -- added to `radiation_sun(dau, cosi, albedo)`. `solar_bc` is this for the sunlight alone. A flux that is negative or not finite is an error |
-| `insolation(dau, cosi, prop, lit=None)` | the sunlight each facet absorbs (W/m2), `S (1-A) max(cos i, 0) lit / dau^2`, `lit` each facet's lit share where something shadows it: what `solar_bc` balances, for `flux_bc` or `Stepper.step` once a script has added what the surface receives from others. `A` is the albedo of `prop`, at the facet's incidence where `albedo_incidence` is set |
+| `insolation(dau, cosi, prop, lit=None, solar_constant=None)` | the sunlight each facet absorbs (W/m2), `S (1-A) max(cos i, 0) lit / dau^2`, `lit` each facet's lit share where something shadows it: what `solar_bc` balances, for `flux_bc` or `Stepper.step` once a script has added what the surface receives from others. `A` is the albedo of `prop`, at the facet's incidence where `albedo_incidence` is set |
 | `albedo_at(cosi, prop)` | each facet's albedo for the direct sunlight at its cosine of incidence: the albedo, grown with the angle where `albedo_incidence` is set. What the facet scatters of the sunlight falling on it: `exchange.absorbed(..., incident_albedo=...)` |
+| `SolarConstant.fixed(value=None)`, `.series(epochs, values)`, `.cycle(mean, amplitude, period, minimum)`; `sc.at(epoch)` | the solar constant (W/m2 at 1 au) through time, for the solar cycle: one value (`SOLAR_CONSTANT` without one), a measured series read linearly between its epochs (s) and held beyond them, or `mean - amplitude cos(2 pi (epoch - minimum) / period)`. `at` takes a number or an array of epochs; its value goes to `solar_constant=` above or to `GpuStepper.solar_constant` |
 | `bottom_adiabatic(t)` | no heat through the base: the last layer at the temperature of the one above |
 | `bottom_flux(t, q, prop, dz)` | a heat flow `q` (W/m2) through the base, from below: `t[-1] = t[-2] + q dz / k`. `q = 0` is `bottom_adiabatic`. The Moon's is 0.018 W/m2. On the GPU: `GpuTpm.set_bottom_flux(q, spacing)`, once |
 | `heat_conduction(t, prop, dt, dz)` | one explicit step of `dt` (s) through each column's interior, layers `dz` apart |
@@ -1754,6 +1755,7 @@ core.heat_conduction(t, ground, dt, dz)
 | `radiative_conductivity` | `chi` in `k(T) = k_c (1 + chi (T / 350)**3)`, `k_c` being `conductivity`: 0 by default, 2.7 for the Moon |
 | `heat_capacity_polynomial` | `c(T) = a[0] + a[1] T + ... + a[4] T**4` (J/kg/K) in place of `heat_capacity`: up to five coefficients, `None` by default |
 | `albedo_incidence` | `(a, b)` in `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`, the albedo growing with the Sun's angle of incidence `i`: `None` by default, `(0.06, 0.25)` for the Moon |
+| `albedo_lommel_seeliger`, `albedo_hapke` | the albedo growing with the angle of incidence by the Lommel-Seeliger law or by Hapke's, in place of `albedo_incidence`, one at a time: `False` by default (below) |
 | `stability_maxdt(dz, s=0.5, temperatures=None)` | the largest stable `dt` over every interior node; with `temperatures=(lowest, highest)` in K, the one that holds at any of them for a ground that changes with temperature |
 | `layers`, `facets` | the shape the arrays broadcast to |
 | `Ground.graded(prop, facets, dz, depth, ratio=1.2, conductivity=None, density=None)` | a column graded with depth: three layers `dz` thick, then each `ratio` times the one above, down past `depth`. For a material that changes with depth, `conductivity` and `density` one a layer, the material's own at each layer's depth |
@@ -1828,6 +1830,18 @@ incidence `i`, `A(i) = albedo + a (i / 45 deg)**3 + b (i / 90 deg)**8`
 read where the sunlight is computed from the Sun's direction: `solar_bc`,
 `insolation`, and `GpuStepper.step_sun` and `insolate`.
 
+Two laws of scattering take its place. `albedo_lommel_seeliger = True` makes
+the albedo the share of the sunlight a Lommel-Seeliger surface sends back,
+`A(i) = albedo (1 - mu ln(1 + 1/mu)) / (1 - ln 2)`, `mu = cos i`, 3.26 times
+the albedo at grazing incidence (Senshu et al. 2022). `albedo_hapke = True`
+makes it Hapke's directional-hemispherical reflectance of isotropic
+scatterers, `A(i) = albedo (1 + 2 g) / (1 + 2 g mu)`, `g = (1 - albedo) /
+(1 + 2 albedo)`, which is `1 - g` at grazing incidence, 2.5 times an albedo
+of 0.1 (Hapke 2012). Both keep the albedo at normal incidence, and one of the
+two at a time: setting the second while the first is on is an error. Each
+is read where `albedo_incidence` is, on the CPU and on the GPU, and by the
+random relief.
+
 What a facet does not absorb of the sunlight it scatters, to the facets that
 see it, so the exchange takes the same albedo for the direct sunlight:
 `core.albedo_at(cosi, prop)` gives it, one a facet, and
@@ -1850,6 +1864,19 @@ Inside the GPU's loop the exchange does the same by itself: it takes what a
 facet scatters as the sunlight falling on it less what it absorbs, both
 written by `insolate`. Inside a crater of a rough surface the albedo is the
 one at normal incidence.
+
+The Sun itself changes a little: the total solar irradiance rises by 1 to 2
+W/m2 from a minimum of the solar cycle to a maximum, about 0.1 per cent
+(Dewitte & Nevens 2016). kalast takes the solar constant as 1361 W/m2
+(`util.SOLAR_CONSTANT`) unless given another, which a run that follows the
+cycle reads each step from a `SolarConstant`:
+
+```python
+sc = core.SolarConstant.series(epochs, tsi)            # a measured series (s, W/m2), or
+sc = core.SolarConstant.cycle(1361.4, 0.6, 11 * year, et_of_a_minimum)
+flux = core.insolation(dau, cosi, prop, lit=lit, solar_constant=sc.at(et))   # CPU
+gpu.solar_constant = sc.at(et)                                               # GPU, before step_sun
+```
 
 The Moon's regolith is also denser and more conductive with depth. A graded
 ground takes such a material by depth:
@@ -1969,6 +1996,7 @@ t = gpu.download()                     # a readback: for a result, not every ste
 | `upload(t)`, `download()`, `surface()` | the temperatures given and read back, `(layers, facets)`; the surface alone, one a facet |
 | `step(flux, dt)` | one step from the flux each facet absorbs |
 | `step_sun(sun_pos, au, dt)` | one step with the sunlight computed on the GPU, `S (1-A) cos(i) lit / r**2`, from the Sun's position in the body's frame (m); needs `set_geometry(positions, normals)` once, and takes `set_lit(lit)` for shadows |
+| `solar_constant` | `S` of `step_sun` and `insolate` (W/m2 at 1 au): `SOLAR_CONSTANT` until set; set it each step from `core.SolarConstant.at(epoch)` to follow the solar cycle |
 | `step_surface(temperature, dt)` | one step with each surface's temperature given |
 | `set_bottom_flux(q)` | the heat flow entering the base (W/m2) |
 | `set_properties(prop)` | the ground sent again after it was changed |
@@ -2093,6 +2121,30 @@ stepper.step(t, (1 - albedo) * sunlight + scattered + thermal, prop, dt, dz)
 | `.shape`, `.nnz`, `.row_sums()`, `.dot(x)`, `.csr()` | what it holds; a row's sum is the share of a facet's radiation that reaches another facet |
 | `.block(first, count)`, `ViewFactors.hstack(parts)`, `ViewFactors.vstack(parts)` | the columns `first` to `first + count` (one body's), numbered from 0; parts side by side (the same rows) or one under the other (the same columns) |
 | `absorbed(vf, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1e-6)` | `(scattered, thermal)`, W/m2 absorbed by each facet: the sunlight the others scatter, `(1 - A_i) sum_j F_ij J_j`, and their thermal radiation, `e_i sum_j F_ij J_j` |
+| `leaving(vf, albedo, emissivity, incident=None, temperature=None, bounces=0, tolerance=1e-6)` | `(scattered, thermal)`, W/m2 that each facet sends out, its two radiosities `J`: what pushes the body (`kalast.tpm.forces`) |
+
+**A reflectance law for the first scattering.** By default every facet scatters as Lambert. With
+`exchange.Scattering(triangles, law, bodies=None, directions=64)`, `law` "lommel-seeliger" or
+"hapke" (kalast's albedo laws, `albedo` their albedo at normal incidence), the sunlight's first
+scattering follows the law:
+
+```python
+sc = exchange.Scattering(triangles, "lommel-seeliger")
+scattered, thermal = exchange.absorbed(vf, albedo, emissivity, incident=s, temperature=t, scattering=sc, sun=sun_dir)
+```
+
+`sun` is the direction of the Sun in the triangles' frame. A facet lit at `mu0` scatters `A(mu0) E` (its
+law's albedo), with the radiance `E f_r(mu0, mu)` toward a direction at `mu`:
+`pi f_r = (w/4)/(mu0 + mu)` (Lommel–Seeliger), or `∝ H(mu0) H(mu)/(mu0 + mu)` scaled to the law
+(Hapke). Within a body, what the facet's own body catches of it is counted by `directions` rays from four
+points on the facet, so that a cavity keeps all it catches. What it catches is shared among the facets it
+sees by `F_ij f_r(mu0, mu_ij)`, along the line between centres. Toward another body it is
+`pi f_r(mu0, mu_ij) F_ij`. The later scatterings are Lambertian, as without a law; `"lambert"` is the
+exchange as it is. On the GPU, `GpuExchange.set_scattering(sc)` and `set_sun(sun)` before each run, from the
+host (`absorbed`) or inside the loop (`exchange`, each body's sunlight from its `insolate`): within 2e-5 of
+the CPU's. Measured (`cargo test --lib tpm::directional`): each law scatters its albedo in all to
+1e-6; a closed box keeps all the sunlight to 1e-5; two small facets far apart receive the point source's
+`E a (pi f_r / pi) mu cos / d^2` to 2e-4.
 
 `vf` has a row and a column for **each facet of every body**: what two bodies send to each other
 and back is then in the answer, with no term of its own. `incident` is the sunlight falling on each
@@ -2132,6 +2184,70 @@ all rays traced. See `notes/2026-11-24_tpm_roughness/`.
 `kalast.tpm.heating` keeps the older form of the same two terms, one body's rows over every body's
 columns, the reflections followed on its own facets only. It computes in the core too, and gives the
 same numbers where the two overlap.
+
+### `kalast.tpm.forces` — the push of what a body sends out (Yarkovsky, YORP)
+
+What a body emits and scatters carries momentum away: a force, which drifts its orbit (the Yarkovsky
+effect), and a torque, which changes its spin (YORP). From the core's `tpm::forces`:
+
+```python
+from kalast.tpm import exchange, forces
+
+r = forces.Recoil(triangles)                     # (n, 3, 3) in metres; one body, the torque about its centre of mass
+force, torque = r.apply(emitted + scattered)     # W/m2 sent out by each facet -> (1, 3) in N, (1, 3) in N m
+
+r = forces.Recoil(triangles, bodies=[(0, n1), (n1, n2)], factors=vf)      # a binary, every body in one frame
+force, torque = r.apply(sum(exchange.leaving(vf, albedo, emissivity, incident=s, temperature=t)))
+
+m = forces.mass(triangles, density=2170.0)       # .volume, .mass, .centre, .inertia (3, 3) about the centre
+```
+
+| | |
+|---|---|
+| `Recoil(triangles, bodies=None, factors=None, centres=None, directions=64)` | the push on each body of one W/m2 sent out by each facet, worked out once; `bodies` are `(first, count)` from facet 0 (one body by default); `centres` the points the torques are taken about (each body's centre of mass by default, which needs a closed mesh) |
+| `.apply(sent)` | `(force, torque)`, `(bodies, 3)` each, N and N m, of what each facet sends out (W/m2) |
+| `.bodies`, `.centres`, `.facets` | what it was made of |
+| `mass(triangles, density=1.0)` | `.volume` (m3), `.mass` (kg), `.centre` and `.inertia`, the tensor about the centre of mass (kg m2), of a closed mesh of uniform density, its triangles turned outward |
+| `spin_change(torques, axis, pole, rate, moment)` | YORP: `(d omega/dt, d gamma/dt, d psi/dt)` from torques (N m, `(n, 3)`) at even times over whole rotations and orbits, in a frame that does not turn; `rate` the spin rate (rad/s), `moment` the moment of inertia about `axis` (`axis @ m.inertia @ axis`) |
+| `drift(accelerations, velocities, a, mu)` | da/dt (m/s) of an orbit, `2 a^2 <v . f> / mu`, from accelerations (a force over the mass; for a binary's mutual orbit `F2 / m2 - F1 / m1`) and velocities at even times over whole orbits: the Yarkovsky drift about the Sun, or BYORP's of the mutual orbit |
+| `byorp(forces, along, pressure, radius)` | BYORP's coefficient `B = <F . t / P> / R^2` of a synchronous secondary (McMahon & Scheeres 2010; Sorli et al. 2025, eq. 7): the force along its motion over the solar pressure, averaged over a mutual orbit, over its radius squared |
+
+A body is pushed by what **escapes** it. What a facet sends to another facet of the same body pushes
+the two ends of one line, which cancel in the force and in the torque alike. So each facet recoils by
+`-W a v / c`, with `v` its escape vector, `(1/pi) int cos(theta) w dOmega` over the directions in which
+it does not see its own body: `(2/3) n` for a facet open to the sky, 0 inside a closed cavity. `v` is
+found by `directions` rays from each of four points on the facet, in cosine-weighted pairs about the
+normal, so that an open facet gets `(2/3) n` exactly; `directions=0` takes every facet as open, which
+is right for a convex body. Between two bodies, `factors` give what one sends the other, along the
+line between the facets' centres; the factors within a body are not used. Emission and scattering are
+taken as Lambertian. The sunlight that arrives is left out: absorbed, it has no secular effect.
+
+**On the GPU**, `kalast._rs.tpm.gpu.GpuRecoil(recoil, slots=1024, context=None)` adds each step's
+force and torque into a slot on the device, and `read()` brings the slots back together, so that a
+rotation's steps cost one readback:
+
+```python
+from kalast._rs.tpm.gpu import GpuRecoil
+gpu = GpuRecoil(r, slots=360, context=ctx)
+for step in range(360):
+    ...                                         # the steppers stepped, the exchange run
+    gpu.push_exchange(exchange)                 # or gpu.push_steppers(steppers, albedo, emissivity), or gpu.push(sent)
+force, torque = gpu.read()                      # (steps, bodies, 3) each, N and N m
+```
+
+What each facet sends out is given from the host (`push`), made from the bodies' `GpuStepper`s
+(`push_steppers`: `e sigma T^4` of each surface and the direct sunlight it scatters, from the
+stepper's sunlight pass, whose flux has to be that sunlight alone), or read from a `GpuExchange`'s
+radiosities after its last run, reflections included (`push_exchange`). The pushes are `Recoil`'s,
+worked out once on the CPU. Each step is summed in single precision, pairwise: within 2e-6 of the CPU's
+against the sum of the pushes' sizes, from the host, from steppers and from an exchange
+(`cargo test --lib tpm::gpu_forces`).
+
+Measured (`cargo test --lib tpm::forces`): a plate open to the sky recoils by `(2/3) W a / c` to
+1e-12; a sphere sending out `W0 max(cos s, 0)` is pushed by `(4 pi / 9) R^2 W0 / c` within 3e-3 at
+20,480 facets; a closed box looking inward, every facet sending out its own amount, is pushed by
+exactly nothing; the bottom of a hemispherical bowl escapes by `(2/3)(1 - cos^3 45) n` within 3 %;
+a cube's and a sphere's volume and inertia are theirs.
 
 ### `kalast.tpm.roughness` — three ways of modelling roughness
 
@@ -2253,7 +2369,7 @@ seen = rough.radiance(observer, t[0], tr[0], prop, band=band)      # per facet, 
 | `kalast._rs.tpm.gpu.GpuReliefProfiles(relief, latitudes_deg, prop, suns, flux, period, rotations=10, layers=100, dz=0.001, scheme="crank-nicolson", physics="kalast", t0=200.0, context=None)` | `ReliefProfiles` on the GPU, the same arguments and results to a float's rounding: the latitudes stepped and the facets' radiance summed on the GPU, `temperatures` read or set, `radiance(normals, sun, observer, wavelength=None, band=None)` keeping the last emission's radiances for the next calls; one `GpuContext` can serve several. Each pass's threads are counted and a pass the system cut short is run again (macOS aborts work that keeps the GPU from the screen): `redone` says how many were, 0 as a rule |
 
 With `prop.albedo_lommel_seeliger = True` the triangles absorb by Senshu et al.'s Lommel-Seeliger law, each at its own
-incidence. Against their figures: the slopes' histogram and the bulk reflectance of their figures 10 and 12 come out
+incidence, and with `prop.albedo_hapke = True` by Hapke's. Against their figures: the slopes' histogram and the bulk reflectance of their figures 10 and 12 come out
 of the generator read as a standard deviation (`notes/2026-12-03_relief_columns/`).
 
 A rough surface and the sunlight the surface reflects in the band go into
@@ -2370,11 +2486,20 @@ r = h.reflectance(mu0=0.8, mu=0.6, alpha=0.1)   # radians
 a = h.bond_albedo()
 ```
 
+**`bond_albedo()` is the spherical albedo**, the share a sphere of the surface
+reflects of the sunlight that falls on it: the law integrated as it is, its
+phase function, surge, roughness and porosity included.
+
 **`k` is Hapke's (2008) porosity factor**, `1` by default, which is the IMSA
 as it was: the reflectance is `k` times larger and the `H` functions are taken
 at `mu / k`. From the filling factor `phi`, one minus the porosity,
 `k = -ln(1 - 1.209 phi^(2/3)) / (1.209 phi^(2/3))`. Fits made with Hapke's 2012
 model carry it: 1.19 for Phobos (87 % porous), 1.21 for Deimos (86 %).
+
+**`b0` is the surge's amplitude**, `B0` in `B0 / (1 + tan(alpha / 2) / h)`. A
+paper that gives `S(0)` instead (Hapke 1986) means `S(0) = B0 w p(0)`, `p(0)`
+the phase function at zero phase, `henyey_greenstein(b, c, 0)`: Buratti et al.
+(2024)'s 0.97 for Didymos is `b0 = 2.3`.
 
 **`theta_bar` is Hapke's macroscopic roughness**, the mean slope angle of
 relief the shape model does not resolve, in **radians** (the literature quotes
@@ -2456,8 +2581,10 @@ sums them over the body, once per epoch, into the single number a photometer
 measures:
 
 ```text
-F = sum_f  r_f(mu0, mu, alpha) * mu0_f * mu_f * A_f * lit_f * vis_f
+F = sum_f  r_f(mu0, mu, alpha) * mu0_f * mu_f * A_f * s_f
 ```
+
+`s_f` is the share of the facet that is both lit and seen, clipped exactly.
 
 `F` is in **mesh area units, per steradian, per unit incident irradiance**.
 Scaling to a real flux is the caller's, because it needs the mesh's length

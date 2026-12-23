@@ -104,8 +104,26 @@ impl Properties {
     }
 
     #[setter]
-    fn set_albedo_lommel_seeliger(&self, v: bool) {
-        self.inner.borrow_mut().laws.lommel_seeliger = v;
+    fn set_albedo_lommel_seeliger(&self, v: bool) -> PyResult<()> {
+        self.inner.borrow_mut().laws.set_lommel_seeliger(v).map_err(crate::tpm::core::py::value_error)
+    }
+
+    /// Whether the albedo grows with the angle of incidence `i` as the share
+    /// of the sunlight a surface of isotropic scatterers sends back to the
+    /// sky in Hapke's model: `A(i) = albedo (1 + 2 g) / (1 + 2 g mu)`, `g =
+    /// (1 - albedo) / (1 + 2 albedo)`, `mu = cos i`, so `albedo` at normal
+    /// incidence and `1 - g` at grazing, 2.5 times it for 0.1 (Hapke 2012).
+    /// In place of `albedo_incidence`, and not with
+    /// `albedo_lommel_seeliger`; `False`, the default, for none. As
+    /// `Ground.albedo_hapke`.
+    #[getter]
+    fn albedo_hapke(&self) -> bool {
+        self.inner.borrow().laws.hapke
+    }
+
+    #[setter]
+    fn set_albedo_hapke(&self, v: bool) -> PyResult<()> {
+        self.inner.borrow_mut().laws.set_hapke(v).map_err(crate::tpm::core::py::value_error)
     }
 
     /// The largest stable time step (s) of the explicit scheme for layers

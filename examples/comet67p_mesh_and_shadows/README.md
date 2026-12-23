@@ -46,7 +46,9 @@ The files:
   `out/67p_osiris/figures/`.
 - [images.csv](images.csv): `shadows.py`'s 57 images, their data sets, and
   where each one's terrain puts the nucleus against SPICE's pointing
-  (`dx`, `dy`, in pixels), measured by `compare.py`.
+  (`dx`, `dy`, in pixels), measured by `compare.py` -- and, for nine images
+  in which it finds no clear maximum, on the images averaged over blocks of
+  4 x 4 pixels.
 - [67p_albedo.npz](67p_albedo.npz): the nucleus's albedo fitted to those
   images, in cubes of the surface 10 m on a side, for `shadows.py`'s
   `albedo`.

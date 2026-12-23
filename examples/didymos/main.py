@@ -26,7 +26,8 @@ app.simulation.load_mesh(
 )
 
 # Buratti et al. (2024), DART's DRACO images and the system's phase curve.
-law = Hapke(w=0.126, b=0.36, c=1.0, b0=0.97, h=0.020, theta_bar=18.0 * RPD, k=1.0)
+# Their S(0) = 0.97 is B0 w p(0), p(0) the phase function at 0: B0 is 2.3.
+law = Hapke(w=0.126, b=0.36, c=1.0, b0=2.3, h=0.020, theta_bar=18.0 * RPD, k=1.0)
 app.simulation.bodies[0].scattering = law
 app.simulation.bodies[1].scattering = law
 
@@ -43,6 +44,8 @@ while app.running:
 
     app.simulation.sun.pos = p_sun
     app.simulation.bodies[0].mat[:3, :3] = m_didy_ej2k
+    # DART's file has Didymos's centre of volume 57 m from its origin (km here).
+    app.simulation.bodies[0].mat[:3, 3] = -m_didy_ej2k @ [0.0157, 0.0425, -0.0342]
     app.simulation.bodies[1].mat[:3, 3] = p_dimo
     app.simulation.bodies[1].mat[:3, :3] = m_dimo_ej2k
 

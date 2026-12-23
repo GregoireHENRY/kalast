@@ -72,11 +72,12 @@ OUT = os.path.join("out", "67p_osiris", f"{METHOD}_{LAW}_{MESH}" + ("-spice" if 
 IFOV = 18.82e-6  # the NAC's pixel, geometric distortion corrected, ROS_OSIRIS_V17.TI
 # The NAC's response fitted to the six of these images from 330 km and more
 # away from perihelion, whose coma it would take for a halo, SHAP7's metre
-# well under their pixels (notes/2026-10-14_67p_response_albedo): a Gaussian
-# core, sigma in pixels, and a share of the light in an exponential halo, its
-# scale in pixels. The archive's products have the Sun's stray light taken
-# out, not the camera's own wings and ghosts.
-NAC_RESPONSE = dict(core=0.97, halo_share=0.133, halo_scale=73.6)
+# well under their pixels, each with a level and a background of its own:
+# a Gaussian core, sigma in pixels, and a
+# share of the light in an exponential halo, its scale in pixels. The
+# archive's products have the Sun's stray light taken out, not the camera's
+# own wings and ghosts.
+NAC_RESPONSE = dict(core=0.973, halo_share=0.0521, halo_scale=52.5)
 
 spice.kclear()
 spice.furnsh(os.path.join(HERE, "rosetta.tm"))
@@ -109,14 +110,12 @@ if LAW == "hapke":
     # orange filter (649 nm), at phases 1.3 to 54 deg.
     sim.bodies[0].scattering = Hapke(w=0.034, b=0.42, c=1.0, b0=2.25, h=0.061, theta_bar=28.0 * RPD, k=1.2)
 elif LAW == "hapke-fit":
-    # The same refitted to 46 of these images, 2 to 94 deg, on SHAP7 in full
-    # (notes/2026-10-13_67p_osiris_shadows): w, b, theta_bar and B0 refitted,
-    # h and k kept. Fornasier et al.'s darkens too fast with phase beyond its
-    # 54 deg: kalast's I/F 1.6 to 2 times too low at 80-94 deg. Through the
-    # NAC's response, whose halo takes light off lit ground, 8 % more
-    # (notes/2026-10-14_67p_response_albedo).
-    w = 0.0385 if "response" in sys.argv else 0.0356
-    sim.bodies[0].scattering = Hapke(w=w, b=0.276, c=1.0, b0=4.73, h=0.061, theta_bar=24.4 * RPD, k=1.2)
+    # The same with w, b and theta_bar fitted to 54 of these images, 2 to 120
+    # deg, on SHAP7 in full, one bounce and the NAC's response in the fit.
+    # Under Fornasier et al.'s, kalast's I/F
+    # is 1.4 to 1.8 times too low between 60 and 100 deg, beyond the 54 deg it
+    # was fitted to.
+    sim.bodies[0].scattering = Hapke(w=0.0420, b=0.359, c=1.0, b0=2.25, h=0.061, theta_bar=25.5 * RPD, k=1.2)
 if "albedo" in sys.argv:
     # Each facet's colour the albedo of the cube its centre falls in: the
     # images' I/F over kalast's, fitted with a factor per image for what the

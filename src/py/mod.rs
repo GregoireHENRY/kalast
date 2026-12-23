@@ -185,6 +185,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyadd_f!(core, crate::tpm::core::py::bottom_adiabatic);
     pyadd_f!(core, crate::tpm::core::py::heat_conduction);
     core.add_class::<crate::tpm::core::py::Ground>()?;
+    core.add_class::<crate::tpm::core::py::SolarConstant>()?;
     core.add_class::<crate::tpm::stepper::py::Stepper>()?;
     tpm.add_submodule(&core)?;
     py.import("sys")?
@@ -193,11 +194,25 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     let exchange = PyModule::new(tpm.py(), "exchange")?;
     exchange.add_class::<crate::tpm::exchange::py::ViewFactors>()?;
+    exchange.add_class::<crate::tpm::directional::py::Scattering>()?;
     pyadd_f!(exchange, crate::tpm::exchange::py::absorbed);
+    pyadd_f!(exchange, crate::tpm::exchange::py::leaving);
     tpm.add_submodule(&exchange)?;
     py.import("sys")?
         .getattr("modules")?
         .set_item("kalast._rs.tpm.exchange", exchange)?;
+
+    let forces = PyModule::new(tpm.py(), "forces")?;
+    forces.add_class::<crate::tpm::forces::py::Recoil>()?;
+    forces.add_class::<crate::tpm::forces::py::Mass>()?;
+    pyadd_f!(forces, crate::tpm::forces::py::mass);
+    pyadd_f!(forces, crate::tpm::forces::py::spin_change);
+    pyadd_f!(forces, crate::tpm::forces::py::drift);
+    pyadd_f!(forces, crate::tpm::forces::py::byorp);
+    tpm.add_submodule(&forces)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("kalast._rs.tpm.forces", forces)?;
 
     let radiance = PyModule::new(tpm.py(), "radiance")?;
     radiance.add_class::<crate::tpm::radiance::py::Band>()?;
@@ -263,6 +278,7 @@ pub fn python_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     gpu.add_class::<tpm::gpu::GpuTpm>()?;
     gpu.add_class::<tpm::gpu::GpuStepper>()?;
     gpu.add_class::<tpm::gpu::GpuExchange>()?;
+    gpu.add_class::<tpm::gpu::GpuRecoil>()?;
     gpu.add_class::<tpm::gpu::GpuCraterColumns>()?;
     gpu.add_class::<tpm::gpu::GpuReliefColumns>()?;
     gpu.add_class::<tpm::gpu::GpuReliefProfiles>()?;

@@ -41,6 +41,16 @@ class Properties:
     al. 2022, for Ryugu). In place of `albedo_incidence`; `False`, the
     default, for none. As `Ground.albedo_lommel_seeliger`.
     """
+    albedo_hapke: bool
+    """Whether the albedo grows with the angle of incidence `i` as the share
+    of the sunlight a surface of isotropic scatterers sends back to the
+    sky in Hapke's model: `A(i) = albedo (1 + 2 g) / (1 + 2 g mu)`, `g =
+    (1 - albedo) / (1 + 2 albedo)`, `mu = cos i`, so `albedo` at normal
+    incidence and `1 - g` at grazing, 2.5 times it for 0.1 (Hapke 2012).
+    In place of `albedo_incidence`, and not with
+    `albedo_lommel_seeliger`; `False`, the default, for none. As
+    `Ground.albedo_hapke`.
+    """
     def stability_maxdt(self, dz: float, s: float = ..., temperatures: tuple[float, float] | None = ...) -> float:
         """The largest stable time step (s) of the explicit scheme for layers
         `dz` (m) apart, `s = 1/2` its limit. For a material that changes

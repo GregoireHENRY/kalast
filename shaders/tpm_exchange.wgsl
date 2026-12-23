@@ -22,7 +22,9 @@ struct Params {
     stride: u32,
     // Stefan and Boltzmann's constant (W m-2 K-4).
     sigma: f32,
-    pad: u32,
+    // 1: the sunlight's first scattering is by a law (`tpm_exchange_law.wgsl`), and its source, `A G1`, is that of
+    // the second: the first pass leaves the visible radiosity at 0.
+    delay: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -68,7 +70,7 @@ fn source_counted(gid: vec3<u32>) -> bool {
         return false;
     }
     let s = sources(f);
-    after[2u * f] = s.x;
+    after[2u * f] = select(s.x, 0.0, params.delay == 1u);
     after[2u * f + 1u] = s.y;
     return true;
 }

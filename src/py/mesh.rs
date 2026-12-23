@@ -360,10 +360,9 @@ impl Mesh {
             return Err(pyo3::exceptions::PyValueError::new_err("positions are (n, 3)"));
         }
         let positions: Vec<Vec3> = p.rows().into_iter().map(|r| Vec3::new(r[0], r[1], r[2])).collect();
-        let indices: Vec<u32> = indices
-            .as_slice()
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err("indices must be contiguous"))?
-            .to_vec();
+        // In the array's order, whatever its memory's: rust-numpy's slice takes a Fortran-ordered `(m, 3)` too, in
+        // its memory's order, and read in threes that joins the wrong vertices.
+        let indices: Vec<u32> = indices.as_array().iter().copied().collect();
         if indices.len() % 3 != 0 || indices.iter().any(|&i| i as usize >= positions.len()) {
             return Err(pyo3::exceptions::PyValueError::new_err("indices come in threes, each a position"));
         }
@@ -1016,10 +1015,12 @@ pub fn view_factor_facets(
     face_b: Bound<'_, Facet>,
     trans_b2a: numpy::PyReadonlyArray2<'_, Float>,
 ) -> Float {
+    // Row by row whatever the memory's order: the slice took a Fortran-ordered matrix (`m.T`) in its memory's.
+    let m: Vec<Float> = trans_b2a.as_array().iter().copied().collect();
     crate::mesh::view_factor_facets(
         &face_a.borrow().inner.borrow(),
         &face_b.borrow().inner.borrow(),
-        &crate::Mat4::from_cols_slice(trans_b2a.as_slice().unwrap()).transpose(),
+        &crate::Mat4::from_cols_slice(&m).transpose(),
     )
 }
 

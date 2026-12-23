@@ -22,5 +22,6 @@ from kalast._rs.tpm.core import (  # noqa
     bottom_adiabatic,
     heat_conduction,
     Ground,
+    SolarConstant,
     Stepper,
 )

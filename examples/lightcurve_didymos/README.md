@@ -31,9 +31,10 @@ al. (2024)'s Hapke law, what each body shadows or hides of the other exact.
       theirs -- the law's own phase curve, a sphere's light under it, taken
       out.
 
-  Rc 16.7 to 16.8 that night as measured, 20.8 reduced: some 0.7 mag
-  fainter than Didymos was, Buratti et al.'s albedo being lower than its
-  H = 18.16 asks (`notes/2026-10-15_didymos_lightcurves/`).
+  Rc 16.7 to 16.8 that night as measured, 20.7 reduced: some 0.7 mag
+  fainter than Didymos was. At opposition, Buratti et al.'s law has the
+  geometric albedo that H = 18.16 asks (0.17 to 0.18), but it falls faster
+  with the phase angle than Didymos does.
 - [scene.py](scene.py): the same night drawn by kalast's renderer, as the
   observatory looks at it, north up, orthographic, 2.4 km top to bottom:
   DART's shape models at their finest or the spheroids, `SHAPES` at its

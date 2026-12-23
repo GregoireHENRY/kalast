@@ -27,6 +27,10 @@ KERNELS = "examples/lightcurve_didymos/kernels.tm"
 DIDYMOS = "/Users/gregoireh/data/mesh/didymos/didymos_g_9309mm_spc_obj_0000n00000_v003.obj"
 DIMORPHOS = "/Users/gregoireh/data/mesh/dimorphos/dimorphos_g_1940mm_spc_obj_0000n00000_v004.obj"
 
+# The centre of volume of DART's Didymos in the file above (km), 57 m from its
+# origin: the body turns about it. Dimorphos's is at its origin.
+CENTRE = [0.0157, 0.0425, -0.0342]
+
 # Ellipsoids extents matching diameter equivalent sphere same volume as meshes above
 # Dimorphos assumed sphere post impact due to tumbling not characterized.
 EXTENTS = [
@@ -53,7 +57,8 @@ START, END = "2022-11-18T00:30", "2022-11-18T06:30"  # UTC
 DT = 120.0  # seconds of the night between two points of the light curve
 
 # Buratti et al. (2024), from DART's images and the system's phase curve.
-LAW = Hapke(w=0.126, b=0.36, c=1.0, b0=0.97, h=0.020, theta_bar=18.0 * RPD, k=1.0)
+# Their S(0) = 0.97 is B0 w p(0), p(0) the phase function at 0: B0 is 2.3.
+LAW = Hapke(w=0.126, b=0.36, c=1.0, b0=2.3, h=0.020, theta_bar=18.0 * RPD, k=1.0)
 
 PLOT = "out/lightcurve_didymos.png"
 AU = 149597870.7  # km
@@ -61,10 +66,12 @@ AU = 149597870.7  # km
 if SHAPES == "meshes":
     meshes = [kalast.mesh.Mesh(path=DIDYMOS), kalast.mesh.Mesh(path=DIMORPHOS)]
     stretch = [numpy.ones(3), numpy.ones(3)]
+    centres = [numpy.array(CENTRE), numpy.zeros(3)]
 else:
     ico = kalast.mesh.Mesh(path="res/ico5.obj")
     meshes = [ico, ico]
     stretch = EXTENTS
+    centres = numpy.zeros((2, 3))
 
 # A sphere under the same law: its light is the law's phase curve, which
 # `reduced` takes out.
@@ -97,9 +104,9 @@ for et in ets:
         numpy.array(spice.pxform("DIMORPHOS_FIXED", "J2000", te)),
     ]
     vertices = []
-    for mesh, name, turn, axes in zip(meshes, ("DIDYMOS", "DIMORPHOS"), turns, stretch):
+    for mesh, name, turn, axes, centre in zip(meshes, ("DIDYMOS", "DIMORPHOS"), turns, stretch, centres):
         place = spice.spkpos(name, te, "J2000", "NONE", "DIDYMOS_BARYCENTER")[0]
-        vertices.append(mesh.positions @ (turn @ numpy.diag(axes)).T + place)
+        vertices.append((mesh.positions - centre) @ (turn @ numpy.diag(axes)).T + place)
     to_sun = numpy.array(spice.spkpos("SUN", te, "J2000", "NONE", "DIDYMOS_BARYCENTER")[0])
     r = numpy.linalg.norm(to_sun)
     to_sun /= r

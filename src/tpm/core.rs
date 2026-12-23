@@ -169,7 +169,103 @@ pub fn radiation_sun(dau: Float, cosi: Float, a: Float) -> Float {
     // dau: distance of Sun is AU
     // cosi: cosine of incidence angle of local surface
     // a: albedo
-    crate::util::SOLAR_CONSTANT * (1.0 - a) * cosi.max(0.0) / dau.powi(2)
+    radiation_sun_with(crate::util::SOLAR_CONSTANT, dau, cosi, a)
+}
+
+/// `radiation_sun` for a solar constant `s` (W/m2 at 1 au) other than
+/// `util::SOLAR_CONSTANT`: the solar cycle, read for a step from a
+/// `SolarConstant`. The same expression, so that `s` the constant itself
+/// gives the same bits.
+#[inline(always)]
+pub fn radiation_sun_with(s: Float, dau: Float, cosi: Float, a: Float) -> Float {
+    s * (1.0 - a) * cosi.max(0.0) / dau.powi(2)
+}
+
+/// The solar constant (W/m2 at 1 au) through time, for a thermal model that
+/// follows the solar cycle: the total solar irradiance rises by 1 to 2 W/m2
+/// from a minimum to a maximum of the cycle, about 0.1 per cent (Dewitte &
+/// Nevens 2016), which kalast leaves out unless given this. `at(epoch)`
+/// gives the value for a step, to pass to `insolation_with`, `solar_bc_with`
+/// or `GpuStepper::set_solar_constant`. Epochs in seconds, on the scale the
+/// caller's steps use (ephemeris time past J2000 with SPICE kernels).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolarConstant {
+    /// One value at every epoch: `util::SOLAR_CONSTANT` by default.
+    Fixed(f64),
+    /// A measured series, epochs ascending: read linearly between two epochs,
+    /// held at the first and the last value beyond them.
+    Series { epochs: Vec<f64>, values: Vec<f64> },
+    /// A cycle, `mean - amplitude cos(2 pi (epoch - minimum) / period)`:
+    /// `mean - amplitude` at the epoch `minimum` of a minimum, `mean +
+    /// amplitude` half a `period` later.
+    Cycle { mean: f64, amplitude: f64, period: f64, minimum: f64 },
+}
+
+impl Default for SolarConstant {
+    fn default() -> Self {
+        Self::Fixed(crate::util::SOLAR_CONSTANT as f64)
+    }
+}
+
+impl SolarConstant {
+    /// One value, finite and not negative.
+    pub fn fixed(value: f64) -> Result<Self> {
+        if !(value >= 0.0 && value.is_finite()) {
+            bail!("the solar constant is {value} W/m2: it must be finite and not negative");
+        }
+        Ok(Self::Fixed(value))
+    }
+
+    /// A series: as many finite values, none negative, as epochs, the epochs
+    /// finite and strictly ascending; one at least.
+    pub fn series(epochs: Vec<f64>, values: Vec<f64>) -> Result<Self> {
+        if epochs.is_empty() || epochs.len() != values.len() {
+            bail!("{} epochs and {} values: as many of each, one at least", epochs.len(), values.len());
+        }
+        if let Some((k, v)) = values.iter().enumerate().find(|(_, v)| !(**v >= 0.0 && v.is_finite())) {
+            bail!("value {k} is {v} W/m2: finite and not negative");
+        }
+        if let Some(k) = (0..epochs.len()).find(|&k| !epochs[k].is_finite() || (k > 0 && !(epochs[k] > epochs[k - 1]))) {
+            bail!("epoch {k} is {}: the epochs must be finite and strictly ascending", epochs[k]);
+        }
+        Ok(Self::Series { epochs, values })
+    }
+
+    /// A cycle about `mean` by `amplitude`, half its range from minimum to
+    /// maximum, of `period` (s), with a minimum at the epoch `minimum`: the
+    /// mean finite and positive, the amplitude not negative and under the
+    /// mean, the period positive.
+    pub fn cycle(mean: f64, amplitude: f64, period: f64, minimum: f64) -> Result<Self> {
+        if !(mean > 0.0 && mean.is_finite()) {
+            bail!("the cycle's mean is {mean} W/m2: finite and positive");
+        }
+        if !(amplitude >= 0.0 && amplitude < mean) {
+            bail!("the cycle's amplitude is {amplitude} W/m2: not negative, and under its mean {mean}");
+        }
+        if !(period > 0.0 && period.is_finite()) || !minimum.is_finite() {
+            bail!("the cycle's period is {period} s and its minimum at {minimum}: a finite positive period, a finite epoch");
+        }
+        Ok(Self::Cycle { mean, amplitude, period, minimum })
+    }
+
+    /// The solar constant (W/m2 at 1 au) at `epoch` (s).
+    pub fn at(&self, epoch: f64) -> f64 {
+        match self {
+            Self::Fixed(v) => *v,
+            Self::Series { epochs, values } => {
+                let k = epochs.partition_point(|&e| e <= epoch);
+                if k == 0 {
+                    values[0]
+                } else if k == epochs.len() {
+                    values[k - 1]
+                } else {
+                    let w = (epoch - epochs[k - 1]) / (epochs[k] - epochs[k - 1]);
+                    values[k - 1] + w * (values[k] - values[k - 1])
+                }
+            }
+            Self::Cycle { mean, amplitude, period, minimum } => mean - amplitude * (std::f64::consts::TAU * (epoch - minimum) / period).cos(),
+        }
+    }
 }
 
 /// Sunlight reflected off one surface element toward another.
@@ -396,6 +492,22 @@ impl<'a> From<GroundView<'a>> for Thermal<'a> {
 ///
 /// which is `w = 2 A0 / (1 - ln 2)`, and `A0 / (1 - ln 2)`, 3.26 `A0`, at
 /// grazing incidence. It takes the place of `[a, b]`.
+///
+/// Or, with `hapke`, the same share for a surface of isotropic scatterers in
+/// Hapke's model, with his approximation of the H-function, `H(x) = (1 +
+/// 2 x) / (1 + 2 gamma x)`, `gamma = sqrt(1 - w)` (Hapke 2012, *Theory of
+/// Reflectance and Emittance Spectroscopy*, 2nd edn), kept to `A0` at
+/// normal incidence:
+///
+/// ```text
+/// r_h(mu) = 1 - gamma H(mu) = (1 - gamma) / (1 + 2 gamma mu)
+/// gamma = (1 - A0) / (1 + 2 A0),   A(i) = A0 (1 + 2 gamma) / (1 + 2 gamma mu),   mu = cos i
+/// ```
+///
+/// which is `w = 1 - gamma^2`, and `A0 (1 + 2 gamma) = 1 - gamma` at
+/// grazing incidence: 2.5 `A0` for `A0 = 0.1`, 2.75 `A0` for 0.045. It
+/// takes the place of `[a, b]` as well, and is not on with
+/// `lommel_seeliger` (`set_hapke`, `set_lommel_seeliger`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Laws {
     /// `chi`: the radiative share of the conduction at 350 K. 0 for none.
@@ -409,6 +521,10 @@ pub struct Laws {
     /// The albedo's growth with the angle of incidence by the
     /// Lommel-Seeliger law instead of `albedo`'s.
     pub lommel_seeliger: bool,
+    /// The albedo's growth with the angle of incidence by Hapke's
+    /// directional-hemispherical reflectance instead of `albedo`'s. Not
+    /// with `lommel_seeliger`, which wins if both are set.
+    pub hapke: bool,
 }
 
 impl Laws {
@@ -419,10 +535,11 @@ impl Laws {
         heat_capacity: Some([-3.6125, 2.7431, 2.3616e-3, -1.2340e-5, 8.9093e-9]),
         albedo: [0.0, 0.0],
         lommel_seeliger: false,
+        hapke: false,
     };
 
     /// Nothing changes: the default.
-    pub const NONE: Laws = Laws { radiative: 0.0, heat_capacity: None, albedo: [0.0, 0.0], lommel_seeliger: false };
+    pub const NONE: Laws = Laws { radiative: 0.0, heat_capacity: None, albedo: [0.0, 0.0], lommel_seeliger: false, hapke: false };
 
     /// `[a, b]` of the Moon's albedo with the angle of incidence (Hayne et
     /// al. 2017, table A1), for `albedo`: not in `MOON`, which is the
@@ -446,6 +563,9 @@ impl Laws {
         if self.lommel_seeliger {
             return (a0 * Self::lommel_seeliger_shape(cosi)).min(1.0);
         }
+        if self.hapke {
+            return Self::hapke_albedo(a0, cosi).min(1.0);
+        }
         if self.albedo == [0.0, 0.0] {
             return a0;
         }
@@ -453,6 +573,35 @@ impl Laws {
         let (x, y) = (i / crate::consts::FRAC_PI_4, i / crate::consts::FRAC_PI_2);
         let y4 = (y * y) * (y * y);
         (a0 + self.albedo[0] * x * x * x + self.albedo[1] * y4 * y4).min(1.0)
+    }
+
+    /// `A0 (1 + 2 gamma) / (1 + 2 gamma mu)`, `gamma = (1 - A0) / (1 + 2
+    /// A0)`: Hapke's directional-hemispherical reflectance of isotropic
+    /// scatterers at `mu = cos i`, kept to `a0` at normal incidence. `1 -
+    /// gamma` at grazing; `a0` 0 and 1 stay 0 and 1.
+    #[inline(always)]
+    pub fn hapke_albedo(a0: Float, cosi: Float) -> Float {
+        let mu = cosi.clamp(0.0, 1.0);
+        let gamma = (1.0 - a0) / (1.0 + 2.0 * a0);
+        a0 * (1.0 + 2.0 * gamma) / (1.0 + 2.0 * gamma * mu)
+    }
+
+    /// `lommel_seeliger` from a script: refused on while `hapke` is.
+    pub fn set_lommel_seeliger(&mut self, on: bool) -> Result<()> {
+        if on && self.hapke {
+            bail!("the albedo follows Hapke's law already: switch albedo_hapke off before albedo_lommel_seeliger on");
+        }
+        self.lommel_seeliger = on;
+        Ok(())
+    }
+
+    /// `hapke` from a script: refused on while `lommel_seeliger` is.
+    pub fn set_hapke(&mut self, on: bool) -> Result<()> {
+        if on && self.lommel_seeliger {
+            bail!("the albedo follows the Lommel-Seeliger law already: switch albedo_lommel_seeliger off before albedo_hapke on");
+        }
+        self.hapke = on;
+        Ok(())
     }
 
     /// `(1 - mu ln(1 + 1 / mu)) / (1 - ln 2)`: the Lommel-Seeliger law's
@@ -1056,10 +1205,27 @@ pub fn solar_bc<'a>(
     thermal: impl Into<Thermal<'a>>,
     dz: Float,
 ) -> Result<()> {
+    solar_bc_with(t, crate::util::SOLAR_CONSTANT, dau, cosi, thermal, dz)
+}
+
+/// `solar_bc` with the solar constant `s` (W/m2 at 1 au) in place of
+/// `util::SOLAR_CONSTANT`: for the solar cycle, a value a step from
+/// `SolarConstant::at`. Finite and not negative.
+pub fn solar_bc_with<'a>(
+    t: ArrayViewMut2<'_, Float>,
+    s: Float,
+    dau: Float,
+    cosi: ArrayView1<'_, Float>,
+    thermal: impl Into<Thermal<'a>>,
+    dz: Float,
+) -> Result<()> {
+    if !(s >= 0.0 && s.is_finite()) {
+        bail!("the solar constant is {s} W/m2: it must be finite and not negative");
+    }
     let thermal = thermal.into();
     let laws = thermal.laws();
     surface_balance(t, thermal, dz, cosi.len(), "cosines of incidence", Newton::default(), true, |i, albedo| {
-        radiation_sun(dau, cosi[i], laws.albedo_at(albedo, cosi[i]))
+        radiation_sun_with(s, dau, cosi[i], laws.albedo_at(albedo, cosi[i]))
     })
 }
 
@@ -1097,7 +1263,18 @@ pub fn albedo_at<'a>(cosi: ArrayView1<'_, Float>, thermal: impl Into<Thermal<'a>
 /// script adds what the surface receives from others. The GPU's twin is
 /// `GpuStepper::insolate`.
 pub fn insolation<'a>(dau: Float, cosi: ArrayView1<'_, Float>, lit: Option<ArrayView1<'_, Float>>, thermal: impl Into<Thermal<'a>>) -> Result<Array1<Float>> {
+    insolation_with(crate::util::SOLAR_CONSTANT, dau, cosi, lit, thermal)
+}
+
+/// `insolation` with the solar constant `s` (W/m2 at 1 au) in place of
+/// `util::SOLAR_CONSTANT`: for the solar cycle, a value a step from
+/// `SolarConstant::at`. Finite and not negative. The GPU's twin is
+/// `GpuStepper::set_solar_constant` before `insolate` or `step_sun`.
+pub fn insolation_with<'a>(s: Float, dau: Float, cosi: ArrayView1<'_, Float>, lit: Option<ArrayView1<'_, Float>>, thermal: impl Into<Thermal<'a>>) -> Result<Array1<Float>> {
     let facets = cosi.len();
+    if !(s >= 0.0 && s.is_finite()) {
+        bail!("the solar constant is {s} W/m2: it must be finite and not negative");
+    }
     if !(dau > 0.0 && dau.is_finite()) {
         bail!("the distance to the Sun is {dau} au: it must be positive");
     }
@@ -1120,7 +1297,7 @@ pub fn insolation<'a>(dau: Float, cosi: ArrayView1<'_, Float>, lit: Option<Array
     }
     Ok(Array1::from_shape_fn(facets, |i| {
         let a0 = if albedo.len() == 1 { albedo[0] } else { albedo[i] };
-        let flux = radiation_sun(dau, cosi[i], laws.albedo_at(a0, cosi[i]));
+        let flux = radiation_sun_with(s, dau, cosi[i], laws.albedo_at(a0, cosi[i]));
         match &lit {
             Some(l) => flux * l[i],
             None => flux,
@@ -2331,24 +2508,28 @@ use pyo3::prelude::*;
     /// the Sun (AU); `cosi` a cosine of incidence per facet, as
     /// `sim.facet_incidence` gives them; `prop` the body's `Properties`, or a
     /// `Ground` for each facet's own albedo, emissivity and top-layer
-    /// conductivity; `dz` the thickness of a layer (m).
+    /// conductivity; `dz` the thickness of a layer (m); `solar_constant`
+    /// (W/m2 at 1 au) the step's, as `SolarConstant.at` gives it through the
+    /// solar cycle, or `None` for `util.SOLAR_CONSTANT`.
     #[cfg_attr(feature = "python", pyfunction)]
-    #[cfg_attr(feature = "python", pyo3(signature = (t: "numpy.ndarray", dau, cosi: "numpy.ndarray", prop: "Properties | Ground", dz)))]
+    #[cfg_attr(feature = "python", pyo3(signature = (t: "numpy.ndarray", dau, cosi: "numpy.ndarray", prop: "Properties | Ground", dz, solar_constant: "float | None" = None)))]
     pub fn solar_bc(
         t: &Bound<'_, PyAny>,
         dau: Float,
         cosi: &Bound<'_, PyAny>,
         prop: &Bound<'_, PyAny>,
         dz: Float,
+        solar_constant: Option<Float>,
     ) -> PyResult<()> {
+        let s = solar_constant.unwrap_or(crate::util::SOLAR_CONSTANT);
         let mut t = temperatures(t)?;
         let cosi = per_facet(cosi, "cosi")?;
         if let Ok(g) = prop.extract::<PyRef<'_, Ground>>() {
             let arrays = g.readonly(prop.py())?;
-            return super::solar_bc(t.as_array_mut(), dau, cosi.view(), arrays.view(), dz).map_err(value_error);
+            return super::solar_bc_with(t.as_array_mut(), s, dau, cosi.view(), arrays.view(), dz).map_err(value_error);
         }
         let prop = body(prop)?;
-        super::solar_bc(t.as_array_mut(), dau, cosi.view(), &*prop.inner.borrow(), dz).map_err(value_error)
+        super::solar_bc_with(t.as_array_mut(), s, dau, cosi.view(), &*prop.inner.borrow(), dz).map_err(value_error)
     }
 
     /// The surface boundary condition from an absorbed flux, every facet at
@@ -2396,21 +2577,93 @@ use pyo3::prelude::*;
     /// `Properties`, or a `Ground` for each facet's own) at that incidence,
     /// where `albedo_incidence` makes it change. What `solar_bc` balances,
     /// for a step that takes a flux: add to it what the surface receives
-    /// from others, then `flux_bc` or `Stepper.step`.
+    /// from others, then `flux_bc` or `Stepper.step`. `solar_constant` (W/m2
+    /// at 1 au) is the step's `S`, as `SolarConstant.at` gives it through
+    /// the solar cycle, or `None` for `util.SOLAR_CONSTANT`.
     #[cfg_attr(feature = "python", pyfunction)]
-    #[cfg_attr(feature = "python", pyo3(signature = (dau, cosi: "numpy.ndarray", prop: "Properties | Ground", lit: "numpy.ndarray | None" = None) -> "numpy.ndarray"))]
-    pub fn insolation<'py>(py: Python<'py>, dau: Float, cosi: &Bound<'py, PyAny>, prop: &Bound<'py, PyAny>, lit: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyArray1<Float>>> {
+    #[cfg_attr(feature = "python", pyo3(signature = (dau, cosi: "numpy.ndarray", prop: "Properties | Ground", lit: "numpy.ndarray | None" = None, solar_constant: "float | None" = None) -> "numpy.ndarray"))]
+    pub fn insolation<'py>(py: Python<'py>, dau: Float, cosi: &Bound<'py, PyAny>, prop: &Bound<'py, PyAny>, lit: Option<&Bound<'py, PyAny>>, solar_constant: Option<Float>) -> PyResult<Bound<'py, PyArray1<Float>>> {
+        let s = solar_constant.unwrap_or(crate::util::SOLAR_CONSTANT);
         let cosi = per_facet(cosi, "cosi")?;
         let lit = lit.map(|l| per_facet(l, "lit")).transpose()?;
         let lit = lit.as_ref().map(|l| l.view());
         let flux = if let Ok(g) = prop.extract::<PyRef<'_, Ground>>() {
             let arrays = g.readonly(py)?;
-            super::insolation(dau, cosi.view(), lit, arrays.view())
+            super::insolation_with(s, dau, cosi.view(), lit, arrays.view())
         } else {
             let prop = body(prop)?;
-            super::insolation(dau, cosi.view(), lit, &*prop.inner.borrow())
+            super::insolation_with(s, dau, cosi.view(), lit, &*prop.inner.borrow())
         };
         Ok(flux.map_err(value_error)?.into_pyarray(py))
+    }
+
+    /// The solar constant (W/m2 at 1 au) through time, for a run that
+    /// follows the solar cycle: the total solar irradiance rises by 1 to 2
+    /// W/m2 from a minimum of the cycle to a maximum, about 0.1 per cent
+    /// (Dewitte & Nevens 2016), which kalast leaves out unless given this.
+    /// `at(epoch)` gives a step's value, for `insolation(...,
+    /// solar_constant=)`, `solar_bc(..., solar_constant=)` and
+    /// `GpuStepper.solar_constant`. Epochs in seconds, on the scale of the
+    /// run's steps (ephemeris time past J2000 with SPICE kernels).
+    ///
+    /// ```python
+    /// sc = core.SolarConstant.series(epochs, values)          # a measured series, read linearly
+    /// sc = core.SolarConstant.cycle(1361.4, 0.6, 11 * YEAR, et_minimum)
+    /// gpu.solar_constant = sc.at(et)                          # each step
+    /// ```
+    #[pyclass(frozen)]
+    pub struct SolarConstant {
+        inner: super::SolarConstant,
+    }
+
+    #[pymethods]
+    impl SolarConstant {
+        /// One value at every epoch, finite and not negative:
+        /// `util.SOLAR_CONSTANT` without one.
+        #[staticmethod]
+        #[pyo3(signature = (value=None))]
+        fn fixed(value: Option<f64>) -> PyResult<Self> {
+            let inner = match value {
+                Some(v) => super::SolarConstant::fixed(v).map_err(value_error)?,
+                None => super::SolarConstant::default(),
+            };
+            Ok(Self { inner })
+        }
+
+        /// A measured series: `values` (W/m2) at `epochs` (s), ascending, read
+        /// linearly between two epochs and held at the ends beyond them.
+        #[staticmethod]
+        fn series(epochs: Vec<f64>, values: Vec<f64>) -> PyResult<Self> {
+            Ok(Self { inner: super::SolarConstant::series(epochs, values).map_err(value_error)? })
+        }
+
+        /// A cycle, `mean - amplitude cos(2 pi (epoch - minimum) / period)`:
+        /// `mean - amplitude` at the epoch `minimum` of a minimum, `mean +
+        /// amplitude` half a `period` (s) later.
+        #[staticmethod]
+        fn cycle(mean: f64, amplitude: f64, period: f64, minimum: f64) -> PyResult<Self> {
+            Ok(Self { inner: super::SolarConstant::cycle(mean, amplitude, period, minimum).map_err(value_error)? })
+        }
+
+        /// The solar constant (W/m2 at 1 au) at `epoch` (s), or at each of an
+        /// array of epochs.
+        /// :pytype: float | numpy.ndarray
+        #[pyo3(signature = (epoch: "float | numpy.ndarray"))]
+        fn at<'py>(&self, py: Python<'py>, epoch: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+            if let Ok(e) = epoch.extract::<f64>() {
+                return Ok(self.inner.at(e).into_pyobject(py)?.into_any());
+            }
+            let e: numpy::PyReadonlyArrayDyn<'py, f64> = epoch.extract()?;
+            Ok(e.as_array().mapv(|t| self.inner.at(t)).into_pyarray(py).into_any())
+        }
+
+        fn __repr__(&self) -> String {
+            match &self.inner {
+                super::SolarConstant::Fixed(v) => format!("SolarConstant.fixed({v})"),
+                super::SolarConstant::Series { epochs, .. } => format!("SolarConstant.series({} epochs)", epochs.len()),
+                super::SolarConstant::Cycle { mean, amplitude, period, minimum } => format!("SolarConstant.cycle({mean}, {amplitude}, {period}, {minimum})"),
+            }
+        }
     }
 
     /// Each facet's albedo for the direct sunlight, at its cosine of
@@ -2839,8 +3092,24 @@ use pyo3::prelude::*;
         }
 
         #[setter]
-        fn set_albedo_lommel_seeliger(&mut self, v: bool) {
-            self.laws.lommel_seeliger = v;
+        fn set_albedo_lommel_seeliger(&mut self, v: bool) -> PyResult<()> {
+            self.laws.set_lommel_seeliger(v).map_err(value_error)
+        }
+
+        /// Whether the albedo grows with the angle of incidence `i` as the
+        /// share of the sunlight a surface of isotropic scatterers sends back
+        /// to the sky in Hapke's model: `A(i) = A0 (1 + 2 g) / (1 + 2 g mu)`,
+        /// `g = (1 - A0) / (1 + 2 A0)`, `mu = cos i`, `A0` being `albedo`
+        /// (Hapke 2012). In place of `albedo_incidence`, and not with
+        /// `albedo_lommel_seeliger`; `False`, the default, for none.
+        #[getter]
+        fn albedo_hapke(&self) -> bool {
+            self.laws.hapke
+        }
+
+        #[setter]
+        fn set_albedo_hapke(&mut self, v: bool) -> PyResult<()> {
+            self.laws.set_hapke(v).map_err(value_error)
         }
 
         /// The largest stable time step (s) for layers `dz` (m) apart, over
@@ -3111,6 +3380,77 @@ mod tests {
         // It takes the place of the Moon's law.
         let both = Laws { albedo: Laws::MOON_ALBEDO, lommel_seeliger: true, ..Laws::NONE };
         assert_eq!(both.albedo_at(a0, 0.5), laws.albedo_at(a0, 0.5));
+    }
+
+    /// The solar constant given for a step: kalast's own gives the same bits as before; another changes what a
+    /// facet absorbs by its ratio, and the balanced surface with it; a series and a cycle give what they say.
+    #[test]
+    fn a_solar_constant_given_for_a_step() {
+        let mut prop = surface(100.0);
+        prop.albedo = 0.12;
+        prop.laws.albedo = Laws::MOON_ALBEDO;
+        let cosi = ndarray::array![1.0, 0.5, 0.1, -0.4];
+        let s = crate::util::SOLAR_CONSTANT;
+        let plain = insolation(1.2, cosi.view(), None, &prop).unwrap();
+        assert_eq!(plain, insolation_with(s, 1.2, cosi.view(), None, &prop).unwrap());
+        assert_eq!(insolation_with(2.0 * s, 1.2, cosi.view(), None, &prop).unwrap(), plain.mapv(|f| 2.0 * f));
+        let cycle = insolation_with(s + 1.5, 1.2, cosi.view(), None, &prop).unwrap();
+        for i in 0..3 {
+            assert!((cycle[i] / plain[i] - (s + 1.5) / s).abs() < 1e-6, "{} for {}", cycle[i] / plain[i], (s + 1.5) / s);
+        }
+        assert!(insolation_with(-1.0, 1.2, cosi.view(), None, &prop).is_err() && insolation_with(Float::NAN, 1.2, cosi.view(), None, &prop).is_err());
+        let dz = 1e-3;
+        let (mut a, mut b, mut c) = (columns(10, 4, 250.0), columns(10, 4, 250.0), columns(10, 4, 250.0));
+        solar_bc(a.view_mut(), 1.2, cosi.view(), &prop, dz).unwrap();
+        solar_bc_with(b.view_mut(), s, 1.2, cosi.view(), &prop, dz).unwrap();
+        solar_bc_with(c.view_mut(), s + 2.0, 1.2, cosi.view(), &prop, dz).unwrap();
+        assert_eq!(a, b);
+        assert!(c[[0, 0]] > a[[0, 0]] && c[[0, 3]] == a[[0, 3]], "{:?} against {:?}", c.row(0), a.row(0));
+
+        // The solar constant through time.
+        assert_eq!(SolarConstant::default().at(1e9), crate::util::SOLAR_CONSTANT as f64);
+        let series = SolarConstant::series(vec![0.0, 10.0, 30.0], vec![1360.0, 1362.0, 1361.0]).unwrap();
+        assert_eq!((series.at(-5.0), series.at(0.0), series.at(10.0), series.at(30.0), series.at(99.0)), (1360.0, 1360.0, 1362.0, 1361.0, 1361.0));
+        assert!((series.at(5.0) - 1361.0).abs() < 1e-12 && (series.at(20.0) - 1361.5).abs() < 1e-12);
+        assert!(SolarConstant::series(vec![0.0, 0.0], vec![1.0, 1.0]).is_err() && SolarConstant::series(vec![0.0], vec![]).is_err());
+        assert!(SolarConstant::series(vec![], vec![]).is_err() && SolarConstant::series(vec![0.0], vec![-1.0]).is_err());
+        let year = 365.25 * 86400.0;
+        let cycle = SolarConstant::cycle(1361.4, 0.6, 11.0 * year, 5.0 * year).unwrap();
+        assert!((cycle.at(5.0 * year) - 1360.8).abs() < 1e-9 && (cycle.at(10.5 * year) - 1362.0).abs() < 1e-9);
+        assert!((cycle.at(7.75 * year) - 1361.4).abs() < 1e-9 && (cycle.at(-6.0 * year) - 1360.8).abs() < 1e-9);
+        assert!(SolarConstant::cycle(1361.0, 1361.0, year, 0.0).is_err() && SolarConstant::cycle(1361.0, 0.5, 0.0, 0.0).is_err());
+        assert!(SolarConstant::fixed(-1.0).is_err() && SolarConstant::fixed(1362.0).unwrap().at(0.0) == 1362.0);
+    }
+
+    /// Hapke's law: `A0` at normal incidence, `1 - gamma` at grazing, `1 - gamma H(mu)` with his approximate
+    /// H-function between, growing with the angle; in place of the Moon's law; not with Lommel-Seeliger's.
+    #[test]
+    fn the_hapke_albedo_is_one_minus_gamma_h() {
+        let laws = Laws { hapke: true, ..Laws::NONE };
+        for a0 in [0.045 as Float, 0.1, 0.3] {
+            assert!((laws.albedo_at(a0, 1.0) - a0).abs() <= 2.0 * Float::EPSILON * a0, "{a0}");
+            let g = (1.0 - a0 as f64) / (1.0 + 2.0 * a0 as f64);
+            let h = |x: f64| (1.0 + 2.0 * x) / (1.0 + 2.0 * g * x);
+            let mut before = Float::INFINITY;
+            for mu in [0.0f64, 0.05, 0.3, 0.7, 0.95, 1.0] {
+                let got = laws.albedo_at(a0, mu as Float);
+                let want = 1.0 - g * h(mu);
+                assert!((got as f64 - want).abs() < 1e-6 * want.max(1e-3), "A0 {a0}, cos i {mu}: {got} for {want}");
+                assert!(got < before, "A0 {a0}: not falling toward normal incidence at cos i {mu}");
+                before = got;
+            }
+            assert!((laws.albedo_at(a0, 0.0) as f64 - (1.0 - g)).abs() < 1e-6, "{a0}");
+        }
+        assert!((laws.albedo_at(0.1, 0.0) - 0.25).abs() < 1e-6);
+        assert_eq!(laws.albedo_at(0.0, 0.3), 0.0);
+        assert_eq!(laws.albedo_at(1.0, 0.3), 1.0);
+        // It takes the place of the Moon's law.
+        let both = Laws { albedo: Laws::MOON_ALBEDO, hapke: true, ..Laws::NONE };
+        assert_eq!(both.albedo_at(0.1, 0.5), laws.albedo_at(0.1, 0.5));
+        // Not both laws at once.
+        let mut l = Laws::NONE;
+        assert!(l.set_hapke(true).is_ok() && l.set_lommel_seeliger(true).is_err() && l.hapke && !l.lommel_seeliger);
+        assert!(l.set_hapke(false).is_ok() && l.set_lommel_seeliger(true).is_ok() && l.set_hapke(true).is_err() && !l.hapke);
     }
 
     #[test]

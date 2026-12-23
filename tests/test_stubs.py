@@ -187,6 +187,34 @@ def _a_reduction():
     return frame, t.reduce(frame, stars, t.Aperture(7.0, 13.0, 23.0))
 
 
+def _a_tetrahedron():
+    """A closed mesh of four triangles turned outward, `(4, 3, 3)`, in the engine's single precision."""
+    import numpy
+
+    v = numpy.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=numpy.float32)
+    return numpy.ascontiguousarray(v[numpy.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])])
+
+
+def _a_relief():
+    """A relief of 32 triangles with its view factors, the columns of one facet under it, and its profiles at the
+    equator over one turn: the three classes of `src/tpm/relief.rs`, as small as they go."""
+    import math
+
+    import numpy
+
+    from kalast.tpm import properties, roughness
+
+    heights = numpy.array([[0.0, 0.1, 0.0, -0.1], [0.1, 0.0, -0.1, 0.0], [0.0, -0.1, 0.0, 0.1], [-0.1, 0.0, 0.1, 0.0]])
+    relief = roughness.Relief.from_heights(heights, spacing=1.0, samples=1, azimuths=24)
+    relief.compute_views(method="disc")
+    prop = properties.Properties(albedo=0.1, emissivity=0.9, density=1500.0, heat_capacity=600.0, thermal_inertia=200.0)
+    prop.compute_conductivity_diffusivity()
+    hours = -2.0 * math.pi * numpy.arange(24) / 24
+    suns = numpy.stack([numpy.cos(hours), numpy.sin(hours), numpy.zeros(24)], axis=1)
+    profiles = roughness.ReliefProfiles(relief, [0.0], prop, suns, 1361.0, 21600.0, rotations=1, layers=8, dz=0.005)
+    return relief, roughness.ReliefColumns([[0.0, 0.0, 1.0]], relief), profiles
+
+
 def _cases():
     """`(stub, class, live object)` triples, built once.
 
@@ -202,6 +230,7 @@ def _cases():
     _mesh = _a_mesh()
     _reduced = _a_reduction()
     _shape = _a_shape()
+    relief, relief_columns, relief_profiles = _a_relief()
     _CASES = [
         # App first: `app.simulation.config.<tab>` is the whole point, and it
         # was the one class this test did not cover when the stubs first
@@ -258,10 +287,21 @@ def _cases():
         ("kalast/entity.pyi", "Camera", kalast.entity.TIRI),
         ("kalast/tpm/properties.pyi", "Properties", kalast.tpm.properties.DEIMOS),
         ("kalast/tpm/core.pyi", "Ground", _a_ground()),
+        ("kalast/tpm/core.pyi", "SolarConstant", kalast.tpm.core.SolarConstant.cycle(1361.4, 0.6, 3.47e8, 0.0)),
         ("kalast/tpm/core.pyi", "Stepper", kalast.tpm.core.Stepper("bdf2")),
         ("kalast/tpm/exchange.pyi", "ViewFactors", kalast.tpm.exchange.ViewFactors.from_csr([0.5], [0], [0, 1], 1)),
+        # The three classes of 9 December 2026 (a reflectance law in the exchange; the recoil of the radiation),
+        # which this list did not hold until the test said so on 11 December.
+        ("kalast/tpm/exchange.pyi", "Scattering", kalast.tpm.exchange.Scattering(_a_tetrahedron(), "lommel-seeliger")),
+        ("kalast/tpm/forces.pyi", "Mass", kalast.tpm.forces.mass(_a_tetrahedron(), density=2000.0)),
+        ("kalast/tpm/forces.pyi", "Recoil", kalast.tpm.forces.Recoil(_a_tetrahedron())),
         ("kalast/tpm/roughness.pyi", "CraterColumns", kalast.tpm.roughness.CraterColumns([[0.0, 0.0, 1.0]], rings=2)),
         ("kalast/tpm/roughness.pyi", "Crater", kalast.tpm.roughness.Crater()),
+        # The relief's three classes: stubbed as `Any` until `src/tpm/relief.rs` was put in the generator's table on
+        # 11 December 2026 (a script then gave `ReliefProfiles` its latitudes in radians).
+        ("kalast/tpm/roughness.pyi", "Relief", relief),
+        ("kalast/tpm/roughness.pyi", "ReliefColumns", relief_columns),
+        ("kalast/tpm/roughness.pyi", "ReliefProfiles", relief_profiles),
         ("kalast/astro.pyi", "Orbit", kalast.astro.Orbit(a=1.6426, e=0.3832)),
         # Added after this list let a broken stub through. `Hapke` shipped
         # advertising `py_reflectance` -- the Rust name, because the generator

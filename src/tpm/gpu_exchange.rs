@@ -31,7 +31,30 @@ struct Params {
     n_facets: u32,
     stride: u32,
     sigma: f32,
-    pad: u32,
+    /// 1: the visible series starts one pass late, its source the second scattering of a law's first.
+    delay: u32,
+}
+
+/// `LawParams` of `shaders/tpm_exchange_law.wgsl`, field for field.
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct LawParams {
+    sun: [f32; 3],
+    law: u32,
+    n_facets: u32,
+    stride: u32,
+    heights: u32,
+    words: u32,
+    h: [[f32; 4]; 8],
+}
+
+/// The sunlight's first scattering by a law on the GPU (`directional::Scattering`'s): its passes and buffers.
+struct GpuLaw {
+    params: wgpu::Buffer,
+    sun: std::sync::atomic::AtomicBool,
+    passes: [(wgpu::ComputePipeline, wgpu::BindGroup); 4],
+    /// Kept for the bind groups: the facets' geometry, the counts, the facets' state, the first irradiance.
+    _buffers: [wgpu::Buffer; 4],
 }
 
 /// A whole buffer at a binding.
@@ -62,6 +85,16 @@ pub struct GpuExchange {
     scatter: wgpu::ComputePipeline,
     /// What a body without craters binds where the craters' incoming light would be.
     nowhere: wgpu::Buffer,
+    /// The two radiosity arrays, two a facet (the visible, the thermal infrared), written in turn from the second.
+    radiosity: [wgpu::Buffer; 2],
+    /// The passes of the last exchange: its radiosity is in `radiosity[last % 2]` (0: none yet).
+    last: std::sync::atomic::AtomicUsize,
+    /// The passes' params, whose `delay` a law sets.
+    params: wgpu::Buffer,
+    /// The view factors' rows: starts, columns, values.
+    rows: [wgpu::Buffer; 3],
+    /// The sunlight's first scattering by a law, if one is set.
+    law: Option<GpuLaw>,
     /// The threads of every pass, a facet each, that ran to their end.
     tally: Tally,
 }
@@ -124,11 +157,11 @@ impl GpuExchange {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let params = Params { n_facets: n as u32, stride, sigma: STEFAN_BOLTZMANN as f32, pad: 0 };
+        let params = Params { n_facets: n as u32, stride, sigma: STEFAN_BOLTZMANN as f32, delay: 0 };
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tpm exchange params"),
             contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
@@ -235,8 +268,176 @@ impl GpuExchange {
             scatter,
             nowhere,
             props: props_buf,
+            radiosity: radiosity.clone(),
+            last: std::sync::atomic::AtomicUsize::new(0),
+            params: params_buf.clone(),
+            rows: [start_buf.clone(), column_buf.clone(), value_buf.clone()],
+            law: None,
             tally,
         })
+    }
+
+    /// The sunlight's first scattering by `scattering`'s law (`directional`), from now on: Lommel–Seeliger's or
+    /// Hapke's; Lambert's takes it back to the exchange as it was. Its facets are the exchange's. The direction
+    /// of the Sun is to be given before each run (`set_sun`). At most 64 rays a point (32 heights).
+    pub fn set_scattering(&mut self, scattering: &super::directional::Scattering) -> Result<()> {
+        use super::directional::Law;
+        let n = self.facets();
+        if scattering.facets() != n {
+            bail!("a scattering law for {} facets and an exchange between {n}", scattering.facets());
+        }
+        let law = match scattering.law() {
+            Law::Lambert => {
+                self.law = None;
+                return Ok(());
+            }
+            Law::LommelSeeliger => 1u32,
+            Law::Hapke => 2u32,
+        };
+        let (heights, counts) = scattering.counts();
+        if heights.len() > 32 {
+            bail!("{} heights of rays: the GPU takes 32 at most (64 directions a point)", heights.len());
+        }
+        let nh = heights.len();
+        let words = nh.div_ceil(4);
+        let mut packed = vec![0u32; n * words];
+        for i in 0..n {
+            for h in 0..nh {
+                packed[i * words + h / 4] |= (counts[i * nh + h] as u32) << (8 * (h % 4));
+            }
+        }
+        let geometry: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let (f, body) = scattering.facet(i);
+                [f.centre.x as f32, f.centre.y as f32, f.centre.z as f32, body as f32, f.normal.x as f32, f.normal.y as f32, f.normal.z as f32, 0.0]
+            })
+            .collect();
+        let mut h = [[0.0f32; 4]; 8];
+        for (k, &v) in heights.iter().enumerate() {
+            h[k / 4][k % 4] = v as f32;
+        }
+        let (_, _, stride) = Context::dispatch_2d(n as u64);
+        let device = &self.ctx.device;
+        let lp = LawParams { sun: [0.0, 0.0, 1.0], law, n_facets: n as u32, stride, heights: nh as u32, words: words as u32, h };
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tpm exchange law params"),
+            contents: bytemuck::bytes_of(&lp),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let stored = |label: &str, contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+        };
+        let geometry = stored("tpm exchange law geometry", bytemuck::cast_slice(&geometry));
+        let counts = stored("tpm exchange law counts", bytemuck::cast_slice(if packed.is_empty() { &[0u32][..] } else { &packed }));
+        let blank = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false })
+        };
+        let state = blank("tpm exchange law state", 16 * n as u64);
+        let first = blank("tpm exchange law first", 4 * n as u64);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tpm exchange law"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/tpm_exchange_law.wgsl").into()),
+        });
+        let [start, column, value] = &self.rows;
+        let pass = |entry_point: &str, entries: &[wgpu::BindGroupEntry<'_>]| {
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(entry_point), layout: &pipeline.get_bind_group_layout(0), entries });
+            (pipeline, bind)
+        };
+        let passes = [
+            pass(
+                "prepare",
+                &[
+                    whole(0, &params),
+                    whole(1, start),
+                    whole(2, column),
+                    whole(3, value),
+                    whole(4, &self.props),
+                    whole(5, &self.given),
+                    whole(6, &geometry),
+                    whole(7, &counts),
+                    whole(8, &state),
+                    whole(11, self.tally.buffer()),
+                ],
+            ),
+            pass(
+                "first_light",
+                &[
+                    whole(0, &params),
+                    whole(1, start),
+                    whole(2, column),
+                    whole(3, value),
+                    whole(5, &self.given),
+                    whole(6, &geometry),
+                    whole(8, &state),
+                    whole(9, &first),
+                    whole(11, self.tally.buffer()),
+                ],
+            ),
+            pass("law_source", &[whole(0, &params), whole(4, &self.props), whole(5, &self.given), whole(9, &first), whole(11, self.tally.buffer())]),
+            pass("law_after", &[whole(0, &params), whole(4, &self.props), whole(9, &first), whole(10, &self.out), whole(11, self.tally.buffer())]),
+        ];
+        self.law = Some(GpuLaw { params, sun: std::sync::atomic::AtomicBool::new(false), passes, _buffers: [geometry, counts, state, first] });
+        Ok(())
+    }
+
+    /// The direction of the Sun in the facets' frame, for a law's first scattering (`set_scattering`).
+    pub fn set_sun(&self, sun: glam::DVec3) -> Result<()> {
+        let Some(law) = &self.law else { bail!("no scattering law: set_scattering first") };
+        let s = sun.normalize_or_zero();
+        if s == glam::DVec3::ZERO || !s.is_finite() {
+            bail!("the direction of the Sun is {sun}");
+        }
+        // The sun's place in LawParams: its first twelve bytes.
+        self.ctx.queue.write_buffer(&law.params, 0, bytemuck::cast_slice(&[s.x as f32, s.y as f32, s.z as f32]));
+        law.sun.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Whether a law is set, and the Sun given for it.
+    fn law_ready(&self) -> Result<Option<&GpuLaw>> {
+        match &self.law {
+            None => Ok(None),
+            Some(law) if law.sun.load(std::sync::atomic::Ordering::Relaxed) => Ok(Some(law)),
+            Some(_) => bail!("a scattering law is set and the direction of the Sun is not: set_sun first"),
+        }
+    }
+
+    /// The law's passes before the series (`prepare`, `first_light`, `law_source`) or after it (`law_after`).
+    fn law_passes<'p>(&'p self, law: &'p GpuLaw, pass: &mut wgpu::ComputePass<'_>, after: bool) {
+        let range = if after { 3..4 } else { 0..3 };
+        for k in range {
+            let (pipeline, bind) = &law.passes[k];
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, Some(bind), &[]);
+            pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+        }
+    }
+
+    /// `delay` of the passes' params: 1 with a law.
+    fn set_delay(&self, law: bool) {
+        // `delay` is Params' fourth u32.
+        self.ctx.queue.write_buffer(&self.params, 12, bytemuck::bytes_of(&(law as u32)));
+    }
+
+    pub fn context(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+
+    /// Where the last exchange (`exchange` or `absorbed`) left the radiosities, two a facet (what each sends out
+    /// in the visible and in the thermal infrared, W/m2), for `GpuRecoil`; `None` before the first.
+    pub(crate) fn last_radiosity(&self) -> Option<&wgpu::Buffer> {
+        match self.last.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            passes => Some(&self.radiosity[passes % 2]),
+        }
     }
 
     /// The exchange inside the GPU's stepping loop, nothing crossing to the host: what each body's facets scatter
@@ -271,7 +472,18 @@ impl GpuExchange {
                 );
             }
         }
+        let law = self.law_ready()?;
+        if law.is_some() && bodies.iter().any(|b| !b.stepper.incident_buffer().1) {
+            bail!(
+                "a scattering law takes the sunlight falling on each facet, which a body's sunlight pass writes: call \
+                 insolate (or step_sun) on every body before the exchange"
+            );
+        }
         let passes = self.passes(bounces)?;
+        // The sources and the passes write the radiosity arrays in turn, the first write the second array: the
+        // last, `passes % 2`.
+        self.last.store(passes, std::sync::atomic::Ordering::Relaxed);
+        self.set_delay(law.is_some());
         let device = &self.ctx.device;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm exchange in the loop") });
         let mut offset = 0u32;
@@ -281,7 +493,16 @@ impl GpuExchange {
             let (gx, gy, stride) = Context::dispatch_2d(n as u64);
             let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tpm exchange io"),
-                contents: bytemuck::cast_slice(&[offset, n as u32, layers as u32, stride, b.craters.is_some() as u32, (b.stepper.albedo_law() != [0.0, 0.0]) as u32, 0, 0]),
+                contents: bytemuck::cast_slice(&[
+                    offset,
+                    n as u32,
+                    layers as u32,
+                    stride,
+                    b.craters.is_some() as u32,
+                    (b.stepper.albedo_law() != [0.0, 0.0]) as u32,
+                    law.is_some() as u32,
+                    0,
+                ]),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let gather = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -316,6 +537,9 @@ impl GpuExchange {
                 pass.set_bind_group(0, Some(gather), &[]);
                 pass.dispatch_workgroups(*gx, *gy, 1);
             }
+            if let Some(law) = law {
+                self.law_passes(law, &mut pass, false);
+            }
             let mut turn = 0;
             pass.set_pipeline(&self.source);
             pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
@@ -330,6 +554,9 @@ impl GpuExchange {
             pass.set_pipeline(&self.absorb);
             pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
             pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+            if let Some(law) = law {
+                self.law_passes(law, &mut pass, true);
+            }
             pass.set_pipeline(&self.scatter);
             for (_, scatter, (gx, gy), _) in &ios {
                 pass.set_bind_group(0, Some(scatter), &[]);
@@ -338,12 +565,12 @@ impl GpuExchange {
         }
         self.ctx.submit(encoder.finish());
         // Each body's gather and scatter, a dispatch of its facets (counted from 0); the series, `passes` and the
-        // absorbed.
+        // absorbed; a law, four.
         for (_, _, _, n) in &ios {
             self.tally.given_range(0, *n);
             self.tally.given_range(0, *n);
         }
-        for _ in 0..passes + 1 {
+        for _ in 0..passes + 1 + 4 * law.is_some() as usize {
             self.tally.given();
         }
         Ok(())
@@ -390,16 +617,28 @@ impl GpuExchange {
         check(&self.factors, &self.albedo, &self.emissivity, incident, temperature, bounces)?;
         let n = self.facets();
         super::exchange::check_incident_albedo(incident_albedo, n)?;
+        let law = self.law_ready()?;
         let passes = self.passes(bounces)?;
+        self.last.store(passes, std::sync::atomic::Ordering::Relaxed);
         let direct = incident_albedo.unwrap_or(&self.albedo);
-        // What each facet scatters of the direct sunlight, in single precision as the shader multiplied it.
-        let given: Vec<f32> = (0..n).flat_map(|i| [incident.map_or(0.0, |s| direct[i] as f32 * s[i] as f32), temperature.map_or(0.0, |t| t[i] as f32)]).collect();
-        self.ctx.queue.write_buffer(&self.given, 0, bytemuck::cast_slice(&given));
-        // Given until each pass ran whole.
+        // What each facet scatters of the direct sunlight, in single precision as the shader multiplied it; with a
+        // law, the sunlight falling on it, which the law's passes scatter.
+        let given: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let sun = incident.map_or(0.0, |s| if law.is_some() { s[i] as f32 } else { direct[i] as f32 * s[i] as f32 });
+                [sun, temperature.map_or(0.0, |t| t[i] as f32)]
+            })
+            .collect();
+        self.set_delay(law.is_some());
+        // Given until each pass ran whole, the inputs written again each time: a law's passes write over them.
         self.ctx.until_finished(&[&self.tally], "the exchange between facets", || {
+            self.ctx.queue.write_buffer(&self.given, 0, bytemuck::cast_slice(&given));
             let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tpm exchange") });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tpm exchange"), timestamp_writes: None });
+                if let Some(law) = law {
+                    self.law_passes(law, &mut pass, false);
+                }
                 // the sources go to the second array; each pass then reads the array the one before wrote
                 let mut turn = 0;
                 pass.set_pipeline(&self.source);
@@ -415,9 +654,12 @@ impl GpuExchange {
                 pass.set_pipeline(&self.absorb);
                 pass.set_bind_group(0, Some(&self.binds[turn]), &[]);
                 pass.dispatch_workgroups(self.dispatch.0, self.dispatch.1, 1);
+                if let Some(law) = law {
+                    self.law_passes(law, &mut pass, true);
+                }
             }
             self.ctx.submit(encoder.finish());
-            for _ in 0..passes + 1 {
+            for _ in 0..passes + 1 + 4 * law.is_some() as usize {
                 self.tally.given();
             }
             Ok(())
@@ -690,6 +932,61 @@ mod tests {
             let worst = got.thermal.iter().fold(0.0_f64, |m, &v| m.max((v as f64 / (e as f64 * black) - 1.0).abs()));
             measured(&format!("isothermal box on the GPU, emissivity {e}: within {worst:.1e} of e sigma T^4 in {} passes", got.thermal_bounces));
             assert!(worst < 2.0e-5, "emissivity {e}: off by {worst}");
+        }
+    }
+
+    #[test]
+    fn a_law_s_first_scattering_on_the_gpu_is_the_cpu_s() {
+        use super::super::directional::{Law, Scattering, absorbed as by_law};
+        let Some(ctx) = device() else { return };
+        // An open box looking inward, each face cut in four, and a plate above it facing down: two bodies.
+        let quad = |o: Vec3, e1: Vec3, e2: Vec3| -> Vec<[Vec3; 3]> {
+            let mut t = Vec::new();
+            for (a, b) in [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)] {
+                let p = o + e1 * a + e2 * b;
+                let (u, v) = (e1 * 0.5, e2 * 0.5);
+                t.extend([[p, p + u, p + u + v], [p, p + u + v, p + v]]);
+            }
+            t
+        };
+        let (x, y, z) = (Vec3::X * 2.0, Vec3::Y * 1.5, Vec3::Z);
+        let o = Vec3::ZERO;
+        let mut t: Vec<[Vec3; 3]> = [quad(o, x, y), quad(o, z, x), quad(o + y, x, z), quad(o, y, z), quad(o + x, z, y)].concat();
+        let box_facets = t.len();
+        t.extend(quad(Vec3::new(-0.5, -0.5, 1.8), Vec3::Y * 2.5, Vec3::X * 3.0));
+        let n = t.len();
+        let factors = ViewFactors::exact(&t);
+        let sun = glam::DVec3::new(0.3, 0.2, 0.93).normalize();
+        let normals: Vec<glam::DVec3> = t.iter().map(|t| super::super::forces::Facet::of(t).normal).collect();
+        let incident: Vec<Float> = normals.iter().map(|nn| (1000.0 * nn.dot(sun).max(0.0)) as Float).collect();
+        let temperature: Vec<Float> = (0..n).map(|i| (200.0 + 7.0 * i as f64) as Float).collect();
+        let (albedo, emissivity) = (vec![0.12 as Float; n], vec![0.9 as Float; n]);
+        for law in [Law::LommelSeeliger, Law::Hapke] {
+            let sc = Scattering::new(&t, &[(0, box_facets), (box_facets, n - box_facets)], law, 32).unwrap();
+            let mut gpu = GpuExchange::new(ctx.clone(), &factors, &albedo, &emissivity).unwrap();
+            // A law set and no Sun given is refused.
+            gpu.set_scattering(&sc).unwrap();
+            assert!(gpu.absorbed(Some(&incident), Some(&temperature), Bounces::default()).is_err());
+            gpu.set_sun(sun).unwrap();
+            for most in [1, 3, 0] {
+                let b = Bounces { most, tolerance: 1e-7 };
+                let cpu = by_law(&factors, &albedo, &emissivity, Some(&incident), None, Some(&temperature), sun, &sc, b).unwrap();
+                let got = gpu.absorbed(Some(&incident), Some(&temperature), b).unwrap();
+                let scale = cpu.scattered.iter().fold(0.0_f64, |m, &v| m.max(v as f64));
+                assert!(scale > 1.0, "{law:?}: little light scattered ({scale})");
+                for i in 0..n {
+                    let d = (got.scattered[i] as f64 - cpu.scattered[i] as f64).abs();
+                    assert!(d < 2e-5 * scale, "{law:?}, {most} bounces, facet {i}: GPU {} against CPU {}", got.scattered[i], cpu.scattered[i]);
+                    let dt = (got.thermal[i] as f64 - cpu.thermal[i] as f64).abs();
+                    assert!(dt < 2e-5 * cpu.thermal.iter().fold(0.0_f64, |m, &v| m.max(v as f64)), "{law:?} thermal, facet {i}");
+                }
+            }
+            // Lambert's takes the exchange back as it was.
+            gpu.set_scattering(&Scattering::new(&t, &[(0, n)], Law::Lambert, 2).unwrap()).unwrap();
+            let plain = gpu.absorbed(Some(&incident), Some(&temperature), Bounces::default()).unwrap();
+            let host = super::super::exchange::absorbed(&factors, &albedo, &emissivity, Some(&incident), Some(&temperature), Bounces::default()).unwrap();
+            let scale = host.scattered.iter().fold(0.0_f64, |m, &v| m.max(v as f64));
+            assert!(plain.scattered.iter().zip(&host.scattered).all(|(g, c)| ((g - c) as f64).abs() < 2e-5 * scale));
         }
     }
 

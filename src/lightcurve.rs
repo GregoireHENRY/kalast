@@ -5,10 +5,14 @@
 //! the sum that turns those into the single number a photometer measures:
 //!
 //! ```text
-//! F = sum_f  r_f(mu0, mu, alpha) * mu0_f * mu_f * A_f * lit_f * vis_f
+//! F = sum_f  r_f(mu0, mu, alpha) * mu0_f * mu_f * A_f * s_f
 //! ```
 //!
-//! with `mu0 = cos i`, `mu = cos e` and `alpha` the Sun-target-observer angle.
+//! with `mu0 = cos i`, `mu = cos e`, `alpha` the Sun-target-observer angle and
+//! `s_f` the share of the facet that is both lit and seen: its lit share times
+//! its visible share, but for the facets that a shadow's edge and a hidden
+//! part's edge both cross, clipped for both at once
+//! ([`crate::shadowing::lit_and_seen`]).
 //! Both halves existed before this module and there was no way to get a curve
 //! out of them: the disc integral lived only inside
 //! `examples/analytical/shadow_quantisation.py` and `mutual_event.py`, hand
@@ -365,6 +369,20 @@ pub fn flux_at(
         })
     });
 
+    // Where a shadow's edge and the edge of what is hidden both cross a
+    // facet, the part both lit and seen is clipped as such: the product of
+    // the two shares would count twice what a moon near opposition shadows
+    // and hides, the whole edge of an eclipse of it.
+    let crossed: Vec<usize> = match (&lit, &vis) {
+        (Some(l), Some(v)) => {
+            let part = |a: &shadowing::LitArea| (1e-6..1.0 - 1e-6).contains(&(a.fraction() as f64));
+            (0..tris.len()).filter(|&i| part(&l[i]) && part(&v[i])).collect()
+        }
+        _ => Vec::new(),
+    };
+    let both = shadowing::lit_and_seen(tris, sun, observer, &crossed);
+    let mut both = crossed.iter().zip(&both).peekable();
+
     // Summed in f64, whatever `Float` is. A fine mesh's facets each add a
     // millionth of the total or less, under f32's step once the sum has grown:
     // on DART's 3,145,728-facet models, Dimorphos's facets after Didymos's were
@@ -403,7 +421,14 @@ pub fn flux_at(
             None => 1.0,
         };
 
-        flux += (law.reflectance(mu0, mu, alpha) * mu0 * mu * area * f_lit * f_vis) as f64;
+        let share = match both.next_if(|(t, _)| **t == i) {
+            Some((_, b)) => {
+                overflowed |= b.overflowed;
+                b.fraction()
+            }
+            None => f_lit * f_vis,
+        };
+        flux += (law.reflectance(mu0, mu, alpha) * mu0 * mu * area * share) as f64;
     }
 
     Ok(Point {
@@ -531,17 +556,19 @@ mod tests {
 
     /// A Lambert surface's albedo under a diffuse sky is its albedo. An
     /// isotropic smooth Hapke surface's is near Hapke's closed form for the
-    /// spherical albedo, the same integral approximated, where that is good,
-    /// at high `w` -- at 0.1 the closed form is 16 % over, where the integral
-    /// agrees with single scattering, `w (2/3)(1 - ln 2) H^2` -- and near 1
-    /// for one that absorbs nothing.
+    /// spherical albedo, the same integral approximated, and near 1 for one
+    /// that absorbs nothing.
     #[test]
     fn a_diffuse_sky_sees_the_albedo() {
         let lambert = Law::Mix(LommelSeeligerLambert { w: 0.3, c: 0.0 });
         assert!((lambert.diffuse_albedo() - 0.3).abs() < 1e-5, "{}", lambert.diffuse_albedo());
         let isotropic = |w| crate::scattering::Hapke { w, b: 0.0, c: 0.5, b0: 0.0, h: 0.05, theta_bar: 0.0, k: 1.0 };
-        let (got, closed) = (Law::Hapke(isotropic(0.9)).diffuse_albedo(), isotropic(0.9).bond_albedo());
-        assert!((got / closed - 1.0).abs() < 0.01, "{got} against {closed}");
+        for w in [0.1, 0.9] {
+            let g = (1.0 - w as f64).sqrt();
+            let closed = (1.0 - g) / (1.0 + g) * (1.0 - g / (3.0 * (1.0 + g)));
+            let got = Law::Hapke(isotropic(w)).diffuse_albedo() as f64;
+            assert!((got / closed - 1.0).abs() < 0.02, "{got} against {closed}");
+        }
         let white = Law::Hapke(isotropic(1.0)).diffuse_albedo();
         assert!((white - 1.0).abs() < 0.02, "{white}");
     }

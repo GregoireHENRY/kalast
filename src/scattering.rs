@@ -546,15 +546,20 @@ impl Hapke {
         (mu0e, mue, shadow)
     }
 
-    /// Bond albedo of a semi-infinite surface with these particle properties.
+    /// The spherical albedo: the share a sphere of this surface reflects of
+    /// the sunlight that falls on it, `2 int A(mu0) mu0 dmu0` with `A(mu0) =
+    /// int r mu dOmega` what the surface reflects of a beam at `mu0`. The
+    /// Bond albedo where `w` is the solar spectrum's, and the albedo a
+    /// thermal model asks for.
     ///
-    /// `A_s = r0 (1 + r0/3) ...` -- Hapke's closed form for the spherical
-    /// albedo, useful as a sanity check on a fitted `w` and as the quantity a
-    /// thermal model actually wants when it asks for "the albedo".
+    /// Integrated over the law as it is, its particles' phase function, its
+    /// surge, roughness and porosity included
+    /// ([`crate::lightcurve::Law::diffuse_albedo`]). Hapke's closed form,
+    /// `r0 (1 - gamma / (3 (1 + gamma)))` with `r0 = (1 - gamma) / (1 +
+    /// gamma)` and `gamma = sqrt(1 - w)`, is for isotropic scatterers alone,
+    /// and 1 to 2 % over there.
     pub fn bond_albedo(&self) -> Float {
-        let gamma = (1.0 - self.w).max(0.0).sqrt();
-        let r0 = (1.0 - gamma) / (1.0 + gamma);
-        r0 * (1.0 - gamma / 3.0 + gamma * gamma * (1.0 - r0) / 3.0)
+        crate::lightcurve::Law::Hapke(*self).diffuse_albedo()
     }
 }
 
@@ -876,5 +881,22 @@ mod tests {
             assert!(a < 1.0, "bond albedo must stay under 1, got {a} at w={w}");
             last = a;
         }
+    }
+
+    /// Isotropic scatterers: near Hapke's closed form. A backscattering dark
+    /// surface: under it, its light sent back where the closed form spreads
+    /// it evenly, and `K` times larger for a porous one.
+    #[test]
+    fn bond_albedo_is_the_integral_of_the_law() {
+        for w in [0.03, 0.1, 0.3, 0.6, 0.9] {
+            let h = Hapke { w, b: 0.0, c: 0.5, b0: 0.0, h: 0.05, theta_bar: 0.0, k: 1.0 };
+            let g = (1.0 - w as f64).sqrt();
+            let closed = (1.0 - g) / (1.0 + g) * (1.0 - g / (3.0 * (1.0 + g)));
+            let a = h.bond_albedo() as f64;
+            assert!((a / closed - 1.0).abs() < 0.02, "w={w}: {a} against {closed}");
+        }
+        let dark = Hapke { w: 0.034, b: 0.42, c: 1.0, b0: 2.25, h: 0.061, theta_bar: 0.0, k: 1.0 };
+        let porous = Hapke { k: 1.2, ..dark };
+        assert!((porous.bond_albedo() / dark.bond_albedo() - 1.2).abs() < 0.01);
     }
 }
