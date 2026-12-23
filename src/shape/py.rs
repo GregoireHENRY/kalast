@@ -569,6 +569,19 @@ fn vectors(a: PyArrayLike2<'_, f64, AllowTypeChange>, what: &str) -> PyResult<Ve
     Ok(a.rows().into_iter().map(|r| V3::new(r[0], r[1], r[2])).collect())
 }
 
+/// [`vectors`] of an array read where it lies, if its rows follow one another
+/// in memory; a copy of it else.
+fn vectors_there<'a>(a: &'a PyArrayLike2<'_, f64, AllowTypeChange>, what: &str) -> PyResult<std::borrow::Cow<'a, [V3]>> {
+    let a = a.as_array();
+    if a.shape()[1] != 3 {
+        return Err(err(format!("{what} are (n, 3)")));
+    }
+    Ok(match a.to_slice() {
+        Some(flat) => bytemuck::cast_slice(flat).into(),
+        None => a.rows().into_iter().map(|r| V3::new(r[0], r[1], r[2])).collect::<Vec<_>>().into(),
+    })
+}
+
 fn rows3<'py>(py: Python<'py>, v: &[V3]) -> Bound<'py, PyArray2<f64>> {
     let flat: Vec<f64> = v.iter().flat_map(|p| p.to_array()).collect();
     PyArray1::from_vec(py, flat).reshape([v.len(), 3]).expect("n x 3")
@@ -614,7 +627,7 @@ impl Surface {
         sun: [f64; 3],
         centre: Option<[f64; 2]>,
     ) -> PyResult<(Bound<'py, PyArray1<u8>>, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-        let (p, n) = (vectors(points, "points")?, vectors(normals, "normals")?);
+        let (p, n) = (vectors_there(&points, "points")?, vectors_there(&normals, "normals")?);
         if p.len() != n.len() {
             return Err(err(format!("{} points, {} normals", p.len(), n.len())));
         }

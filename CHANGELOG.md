@@ -11,6 +11,8 @@ released, and the gate refuses the tag until it has.
 
 ## Unreleased
 
+- `kalast.shape.Surface.sees` takes about half the time, with the same values to the bit: the rays of eight neighbouring points, to the camera and to the Sun, go through the surface together, and arrays that are contiguous are read without a copy.
+- `kalast.shape` works on `RAYON_NUM_THREADS` threads where that is set, as the thermal model does, instead of on every core at every call: with many processes side by side, each on one thread, half of the processor went into starting threads.
 - The Python stubs describe `roughness.Relief`, `ReliefColumns` and `ReliefProfiles`: an editor shows their arguments and units (`ReliefProfiles` takes its latitudes in degrees) where it showed nothing.
 - `roughness.ReliefProfiles.radiance` is 6 to 50 times faster, with the same values to the bit: the radiances of a latitude at a step are made once, and kept for the next calls with the same wavelength or band (the calls that gain the most), and the relief is looked at once for a facet's two nearest steps.
 - `lightcurve.flux` and `lightcurve.lightcurve` clip the part of a facet that is both lit and seen, where they multiplied its lit share by its visible share: a facet crossed by a moon's shadow and by the moon itself counted what they have in common twice, which made an eclipse near opposition up to a few per cent too deep on a coarse mesh.

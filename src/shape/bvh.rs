@@ -26,6 +26,40 @@ pub struct Bvh {
 const BINS: usize = 12;
 const LEAF: usize = 4;
 
+/// How many rays go through the tree together ([`Bvh::blocked_pack`]).
+pub const PACK: usize = 8;
+
+/// A number a ray.
+type Lanes = [f32; PACK];
+
+/// Rays side by side: those of points near one another towards the same
+/// camera, or the same Sun, go through nearly the same boxes.
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+pub struct Rays {
+    o: [Lanes; 3],
+    d: [Lanes; 3],
+    inv: [Lanes; 3],
+    far: Lanes,
+}
+
+impl Rays {
+    /// From each origin along its unit direction, as far as its number; at
+    /// most [`PACK`] of them.
+    pub fn new(rays: impl Iterator<Item = (V3, V3, F)>) -> Rays {
+        let mut r = Rays { o: [[0.0; PACK]; 3], d: [[0.0; PACK]; 3], inv: [[0.0; PACK]; 3], far: [0.0; PACK] };
+        for (i, (o, d, far)) in rays.take(PACK).enumerate() {
+            for (a, (o, d)) in [(o.x, d.x), (o.y, d.y), (o.z, d.z)].into_iter().enumerate() {
+                r.o[a][i] = o as f32;
+                r.d[a][i] = d as f32;
+                r.inv[a][i] = 1.0 / d as f32;
+            }
+            r.far[i] = far as f32;
+        }
+        r
+    }
+}
+
 impl Bvh {
     /// Over `indices`' triangles of `positions`. Three seconds or so for 4M.
     pub fn new<P: Copy + Into<V3>>(positions: &[P], indices: &[u32]) -> Bvh {
@@ -85,6 +119,87 @@ impl Bvh {
     /// before `far`, facets for which `skip` holds aside.
     pub fn blocked(&self, origin: V3, dir: V3, far: F, skip: &dyn Fn(u32) -> bool) -> bool {
         self.trace(origin, dir, far, true, skip).is_some()
+    }
+
+    /// [`Bvh::blocked`] for the rays of `on` (a bit each), no facet skipped:
+    /// the bits of those that meet a triangle. The same tests of the same
+    /// numbers for each, and so the same answers; the rays go through the
+    /// tree together, a box or a triangle against all of them at once.
+    pub fn blocked_pack(&self, rays: &Rays, on: u32) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has what the function is compiled for.
+            return unsafe { self.pack_avx2(rays, on) };
+        }
+        self.pack(rays, on, enters, triangles)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn pack_avx2(&self, rays: &Rays, on: u32) -> u32 {
+        self.pack(rays, on, |n, r| avx2::enters(n, r), |t, r| avx2::triangles(t, r))
+    }
+
+    /// The way through the tree, with the two tests it makes.
+    #[inline(always)]
+    fn pack(&self, rays: &Rays, on: u32, enters: impl Fn(&Node, &Rays) -> (u32, Lanes), triangles: impl Fn(&[[f32; 3]; 3], &Rays) -> u32) -> u32 {
+        if self.tris.is_empty() {
+            return 0;
+        }
+        let mut met = 0;
+        // A leaf's triangles, for the rays that enter it.
+        let leaf = |node: &Node, on: u32, met: &mut u32| {
+            let first = node.first as usize;
+            for t in &self.tris[first..first + node.count as usize] {
+                *met |= triangles(t, rays) & on;
+            }
+        };
+        let root = &self.nodes[0];
+        if root.count > 0 {
+            leaf(root, on, &mut met);
+            return met;
+        }
+        let mut stack = [(0u32, 0u32); 128];
+        let mut top = 0;
+        let (mut at, mut left) = (root.first, on);
+        loop {
+            // The two boxes in the one that `left` entered: their first is `at`.
+            let (a, b) = (&self.nodes[at as usize], &self.nodes[at as usize + 1]);
+            let (in_a, ta) = enters(a, rays);
+            let (in_b, tb) = enters(b, rays);
+            let (mut in_a, mut in_b) = (in_a & left, in_b & left);
+            if a.count > 0 && in_a != 0 {
+                leaf(a, in_a, &mut met);
+                in_a = 0;
+            }
+            if b.count > 0 && in_b != 0 {
+                leaf(b, in_b, &mut met);
+                in_b = 0;
+            }
+            // On into the nearer of what is left, by its first ray; the other waits.
+            left = if in_a != 0 && in_b != 0 {
+                let lane = left.trailing_zeros() as usize;
+                let (near, far) = if ta[lane] <= tb[lane] { ((a, in_a), (b, in_b)) } else { ((b, in_b), (a, in_a)) };
+                stack[top] = (far.0.first, far.1);
+                top += 1;
+                at = near.0.first;
+                near.1
+            } else if in_a != 0 {
+                at = a.first;
+                in_a
+            } else {
+                at = b.first;
+                in_b
+            } & !met; // a ray that has met one is done
+            while left == 0 {
+                if top == 0 {
+                    return met;
+                }
+                top -= 1;
+                at = stack[top].0;
+                left = stack[top].1 & !met;
+            }
+        }
     }
 
     /// The first triangle the ray meets before `far`: its distance and its
@@ -285,6 +400,121 @@ fn enter(node: &Node, o: [f32; 3], inv: [f32; 3], far: f32) -> Option<f32> {
     (t0 <= t1).then_some(t0)
 }
 
+/// A bit a lane that holds.
+#[inline(always)]
+fn bits(holds: [bool; PACK]) -> u32 {
+    holds.iter().enumerate().fold(0, |m, (i, &h)| m | (h as u32) << i)
+}
+
+/// [`enter`] for each ray, against its `far`: a bit where it enters, and
+/// where.
+#[inline(always)]
+fn enters(node: &Node, r: &Rays) -> (u32, Lanes) {
+    let (mut t0, mut t1) = ([0f32; PACK], r.far);
+    for a in 0..3 {
+        for i in 0..PACK {
+            let ta = (node.lo[a] - r.o[a][i]) * r.inv[a][i];
+            let tb = (node.hi[a] - r.o[a][i]) * r.inv[a][i];
+            let (ta, tb) = if ta <= tb { (ta, tb) } else { (tb, ta) };
+            t0[i] = if ta > t0[i] { ta } else { t0[i] };
+            t1[i] = if tb < t1[i] { tb } else { t1[i] };
+        }
+    }
+    (bits(std::array::from_fn(|i| t0[i] <= t1[i])), t0)
+}
+
+/// [`triangle`] for each ray: a bit where it meets it before its `far`.
+#[inline(always)]
+fn triangles(t: &[[f32; 3]; 3], r: &Rays) -> u32 {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let e1 = sub(t[1], t[0]);
+    let e2 = sub(t[2], t[0]);
+    let mut meets = [false; PACK];
+    for i in 0..PACK {
+        let (o, d) = ([r.o[0][i], r.o[1][i], r.o[2][i]], [r.d[0][i], r.d[1][i], r.d[2][i]]);
+        let p = cross(d, e2);
+        let det = dot(e1, p);
+        let inv = 1.0 / det;
+        let s = sub(o, t[0]);
+        let u = dot(s, p) * inv;
+        let q = cross(s, e1);
+        let v = dot(d, q) * inv;
+        let at = dot(e2, q) * inv;
+        // Every test made: no ray waits for another's branch.
+        meets[i] = !(det.abs() < 1e-20) & (u >= 0.0) & (u <= 1.0) & !(v < 0.0) & !(u + v > 1.0) & (at > 0.0) & (at < r.far[i]);
+    }
+    bits(meets)
+}
+
+/// The same two tests in the processor's own instructions, which the
+/// compiler does not make of the loops over the lanes.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Lanes, Node, Rays, PACK};
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn enters(node: &Node, r: &Rays) -> (u32, Lanes) {
+        // SAFETY: loads and stores of whole arrays of eight.
+        unsafe {
+            let (mut t0, mut t1) = (_mm256_setzero_ps(), _mm256_loadu_ps(r.far.as_ptr()));
+            for a in 0..3 {
+                let (o, inv) = (_mm256_loadu_ps(r.o[a].as_ptr()), _mm256_loadu_ps(r.inv[a].as_ptr()));
+                let ta = _mm256_mul_ps(_mm256_sub_ps(_mm256_set1_ps(node.lo[a]), o), inv);
+                let tb = _mm256_mul_ps(_mm256_sub_ps(_mm256_set1_ps(node.hi[a]), o), inv);
+                // `if ta <= tb`: a NaN swaps them, as there.
+                let le = _mm256_cmp_ps::<_CMP_LE_OQ>(ta, tb);
+                let (near, far) = (_mm256_blendv_ps(tb, ta, le), _mm256_blendv_ps(ta, tb, le));
+                // max(a, b) is `if a > b { a } else { b }`, a NaN giving b; min so too.
+                t0 = _mm256_max_ps(near, t0);
+                t1 = _mm256_min_ps(far, t1);
+            }
+            let mut at = [0f32; PACK];
+            _mm256_storeu_ps(at.as_mut_ptr(), t0);
+            (_mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LE_OQ>(t0, t1)) as u32, at)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn triangles(t: &[[f32; 3]; 3], r: &Rays) -> u32 {
+        // SAFETY: loads of whole arrays of eight.
+        unsafe {
+            let all = |x: [f32; 3]| [_mm256_set1_ps(x[0]), _mm256_set1_ps(x[1]), _mm256_set1_ps(x[2])];
+            let of = |x: &[Lanes; 3]| [_mm256_loadu_ps(x[0].as_ptr()), _mm256_loadu_ps(x[1].as_ptr()), _mm256_loadu_ps(x[2].as_ptr())];
+            let sub = |a: [__m256; 3], b: [__m256; 3]| [_mm256_sub_ps(a[0], b[0]), _mm256_sub_ps(a[1], b[1]), _mm256_sub_ps(a[2], b[2])];
+            let less = |a, b, c, d| _mm256_sub_ps(_mm256_mul_ps(a, b), _mm256_mul_ps(c, d));
+            let cross = |a: [__m256; 3], b: [__m256; 3]| [less(a[1], b[2], a[2], b[1]), less(a[2], b[0], a[0], b[2]), less(a[0], b[1], a[1], b[0])];
+            let dot = |a: [__m256; 3], b: [__m256; 3]| _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(a[0], b[0]), _mm256_mul_ps(a[1], b[1])), _mm256_mul_ps(a[2], b[2]));
+            let edge = |k: usize| all([t[k][0] - t[0][0], t[k][1] - t[0][1], t[k][2] - t[0][2]]);
+            let (e1, e2, o, d) = (edge(1), edge(2), of(&r.o), of(&r.d));
+            let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+            let p = cross(d, e2);
+            let det = dot(e1, p);
+            let inv = _mm256_div_ps(one, det);
+            let s = sub(o, all(t[0]));
+            let u = _mm256_mul_ps(dot(s, p), inv);
+            let q = cross(s, e1);
+            let v = _mm256_mul_ps(dot(d, q), inv);
+            let at = _mm256_mul_ps(dot(e2, q), inv);
+            let size = _mm256_andnot_ps(_mm256_set1_ps(-0.0), det);
+            let holds = [
+                _mm256_cmp_ps::<_CMP_NLT_UQ>(size, _mm256_set1_ps(1e-20)),
+                _mm256_cmp_ps::<_CMP_GE_OQ>(u, zero),
+                _mm256_cmp_ps::<_CMP_LE_OQ>(u, one),
+                _mm256_cmp_ps::<_CMP_NLT_UQ>(v, zero),
+                _mm256_cmp_ps::<_CMP_NGT_UQ>(_mm256_add_ps(u, v), one),
+                _mm256_cmp_ps::<_CMP_GT_OQ>(at, zero),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(at, _mm256_loadu_ps(r.far.as_ptr())),
+            ];
+            _mm256_movemask_ps(holds.into_iter().reduce(|a, b| _mm256_and_ps(a, b)).expect("seven")) as u32
+        }
+    }
+}
+
 /// Moller-Trumbore: the distance along the ray to the triangle, either
 /// side of it.
 #[inline]
@@ -346,10 +576,8 @@ mod tests {
         assert!(bvh.first(V3::new(0.3, 0.6, 0.5), V3::Z, 10.0, &skip).is_none_or(|(_, g)| g != f));
     }
 
-    #[test]
-    fn many_triangles_agree_with_brute_force() {
-        // A bumpy sheet of 20k triangles, rays from above at random.
-        let n = 101;
+    /// A bumpy sheet of `2 (n - 1)^2` triangles.
+    fn sheet(n: usize) -> (Vec<V3>, Vec<u32>) {
         let mut p = vec![];
         for j in 0..n {
             for i in 0..n {
@@ -364,13 +592,58 @@ mod tests {
                 idx.extend_from_slice(&[a, a + 1, a + n as u32 + 1, a, a + n as u32 + 1, a + n as u32]);
             }
         }
-        let bvh = Bvh::new(&p, &idx);
-        let none = |_: u32| false;
+        (p, idx)
+    }
+
+    /// Numbers from 0 to 1, the same every time.
+    fn numbers() -> impl FnMut() -> F {
         let mut seed = 12345u64;
-        let mut rand = || {
+        move || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 11) as F / (1u64 << 53) as F
-        };
+        }
+    }
+
+    #[test]
+    fn a_pack_of_rays_has_each_rays_own_answer() {
+        let (p, idx) = sheet(101);
+        let none = |_: u32| false;
+        let mut rand = numbers();
+        let (mut met, mut free) = (0, 0);
+        for few in [idx.len() / 3, 3, 0] {
+            // The whole sheet; three triangles, the root a leaf; none at all.
+            let bvh = Bvh::new(&p, &idx[..3 * few]);
+            for k in 0..3000 {
+                // Rays from about one place, one way or every way, some along an axis, some short.
+                let (at, way) = (V3::new(rand() * 10.0, rand() * 10.0, rand() * 2.4 - 1.2), V3::new(rand() - 0.5, rand() - 0.5, rand() - 0.3));
+                let wide = if k % 3 == 0 { 2.0 } else { 0.05 };
+                let rays: [(V3, V3, F); PACK] = std::array::from_fn(|i| {
+                    let mut turned = || V3::new(rand() - 0.5, rand() - 0.5, rand() - 0.5) * wide;
+                    let (o, mut d) = (at + turned(), way + turned());
+                    if (k + i) % 7 == 0 {
+                        d = [V3::X, V3::NEG_Y, V3::Z][(k + i) % 3];
+                    }
+                    (o, d.normalize(), if (k + i) % 5 == 0 { rand() } else { F::INFINITY })
+                });
+                let pack = Rays::new(rays.into_iter());
+                let on = if k % 4 == 0 { (rand() * 256.0) as u32 } else { 255 };
+                let alone = rays.iter().enumerate().filter(|(i, r)| on >> i & 1 == 1 && bvh.blocked(r.0, r.1, r.2, &none)).fold(0, |m, (i, _)| m | 1 << i);
+                assert_eq!(bvh.blocked_pack(&pack, on), alone, "{rays:?}");
+                assert_eq!(bvh.pack(&pack, on, enters, triangles), alone, "without the processor's own instructions: {rays:?}");
+                met += alone.count_ones();
+                free += (on & !alone).count_ones();
+            }
+        }
+        assert!(met > 5000 && free > 5000, "{met} met one, {free} none");
+    }
+
+    #[test]
+    fn many_triangles_agree_with_brute_force() {
+        // 20k triangles, rays from above at random.
+        let (p, idx) = sheet(101);
+        let bvh = Bvh::new(&p, &idx);
+        let none = |_: u32| false;
+        let mut rand = numbers();
         for _ in 0..200 {
             let o = V3::new(rand() * 10.0, rand() * 10.0, 3.0);
             let d = V3::new(rand() - 0.5, rand() - 0.5, -1.0).normalize();

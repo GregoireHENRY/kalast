@@ -89,14 +89,24 @@ pub use solve::{Options, Report, ViewReport};
 pub use surface::{choose, plan, Samples, Seen, Surface, Tile, FACING, IN_FRAME, LIT, SEEN};
 pub use view::View;
 
-/// `f(0), ..., f(count - 1)` over the machine's cores, in order.
+/// The threads the work here is shared among: `RAYON_NUM_THREADS`, as the
+/// thermal model's, else the machine's cores. A script that runs many
+/// processes gives each its share by it: eight of them, each starting
+/// sixteen threads at every call, spent half the processor on threads.
+fn threads() -> usize {
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .filter(|&n: &usize| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |t| t.get()))
+}
+
+/// `f(0), ..., f(count - 1)` over the machine's cores ([`threads`]), in order.
 ///
 /// Contiguous chunks, one a thread: the work here -- a view's points, or a
 /// run of grid points -- costs about the same everywhere.
 pub(crate) fn par_map<T: Send, F: Fn(usize) -> T + Sync>(count: usize, f: F) -> Vec<T> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |t| t.get())
-        .min(count.max(1));
+    let threads = threads().min(count.max(1));
     if threads <= 1 {
         return (0..count).map(f).collect();
     }

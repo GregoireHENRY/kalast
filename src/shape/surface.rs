@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use super::bvh::Bvh;
+use super::bvh::{Bvh, Rays, PACK};
 use super::maplet::{frame, Maplet};
 use super::par_map;
 use super::view::View;
@@ -145,16 +145,14 @@ impl Surface {
     /// its normal: in its frame, facing it, nothing of the surface between
     /// them, and lit. The camera's image and mask are not used.
     pub fn sees(&self, points: &[V3], normals: &[V3], camera: &View) -> Vec<Seen> {
-        let none = |_: u32| false;
-        par_map(points.len(), |k| {
+        let mut seen = par_map(points.len(), |k| {
             let (p, n) = (points[k], normals[k]);
             let mut seen = Seen::default();
             let Some((x, y, depth)) = camera.project(p) else {
                 return seen;
             };
             let to = camera.position - p;
-            let distance = to.length();
-            let (e, sun) = (to / distance, camera.sun);
+            let (e, sun) = (to / to.length(), camera.sun);
             let (mu, mu0) = (n.dot(e), n.dot(sun));
             seen.scale = depth / camera.focal;
             seen.incidence = mu0.clamp(-1.0, 1.0).acos();
@@ -165,17 +163,36 @@ impl Surface {
             if mu > 0.0 {
                 seen.flags |= FACING;
             }
-            if seen.flags == IN_FRAME | FACING {
-                let from = p + n * self.lift;
-                if !self.bvh.blocked(from, e, distance, &none) {
-                    seen.flags |= SEEN;
+            seen
+        });
+        // What is in the frame and faces the camera, neighbours together:
+        // their rays go through the tree a pack at a time.
+        let facing = near_one_another(points, (0..points.len() as u32).filter(|&k| seen[k as usize].flags == IN_FRAME | FACING).collect());
+        let free = par_map(facing.len().div_ceil(PACK), |b| {
+            let at = &facing[b * PACK..((b + 1) * PACK).min(facing.len())];
+            let from = |k: u32| points[k as usize] + normals[k as usize] * self.lift;
+            let to_camera = Rays::new(at.iter().map(|&k| {
+                let to = camera.position - points[k as usize];
+                let distance = to.length();
+                (from(k), to / distance, distance)
+            }));
+            let hidden = self.bvh.blocked_pack(&to_camera, (1 << at.len()) - 1);
+            let day = at.iter().enumerate().fold(0, |m, (i, &k)| m | ((normals[k as usize].dot(camera.sun) > 0.0) as u32) << i);
+            let dark = if day == 0 { 0 } else { self.bvh.blocked_pack(&Rays::new(at.iter().map(|&k| (from(k), camera.sun, F::INFINITY))), day) };
+            (!hidden, day & !dark)
+        });
+        for (at, (visible, sunlit)) in facing.chunks(PACK).zip(free) {
+            for (i, &k) in at.iter().enumerate() {
+                let flags = &mut seen[k as usize].flags;
+                if visible >> i & 1 == 1 {
+                    *flags |= SEEN;
                 }
-                if mu0 > 0.0 && !self.bvh.blocked(from, sun, F::INFINITY, &none) {
-                    seen.flags |= LIT;
+                if sunlit >> i & 1 == 1 {
+                    *flags |= LIT;
                 }
             }
-            seen
-        })
+        }
+        seen
     }
 
     /// The pixels of `view` that show `maplet` as its own grid can tell it:
@@ -526,6 +543,44 @@ pub fn choose(scales: &[F], suns: &[V3], views: &[V3], seen: Option<&[Vec<u32>]>
     taken
 }
 
+/// `which` of `points` in an order in which neighbours follow one another:
+/// along the Morton curve of 128 cubes a side, sorted by its two halves.
+fn near_one_another(points: &[V3], which: Vec<u32>) -> Vec<u32> {
+    let (lo, hi) = which.iter().fold((V3::INFINITY, V3::NEG_INFINITY), |(lo, hi), &k| (lo.min(points[k as usize]), hi.max(points[k as usize])));
+    let cell = ((hi - lo).max_element() / 127.999).max(F::MIN_POSITIVE);
+    let mut from: Vec<(u32, u32)> = which.into_iter().map(|k| (cube(points[k as usize] - lo, cell), k)).collect();
+    let mut to = vec![(0, 0); from.len()];
+    for shift in [0, 11] {
+        let mut next = [0u32; 2049];
+        for (code, _) in &from {
+            next[(code >> shift & 2047) as usize + 1] += 1;
+        }
+        for i in 0..2048 {
+            next[i + 1] += next[i];
+        }
+        for &one in &from {
+            let at = &mut next[(one.0 >> shift & 2047) as usize];
+            to[*at as usize] = one;
+            *at += 1;
+        }
+        std::mem::swap(&mut from, &mut to);
+    }
+    from.into_iter().map(|(_, k)| k).collect()
+}
+
+/// The Morton code, seven bits an axis, of the cube of side `cell` that
+/// holds `p`, all of whose coordinates are 0 or more.
+fn cube(p: V3, cell: F) -> u32 {
+    let spread = |x: u32| {
+        let mut x = x & 127;
+        x = (x | x << 8) & 0xf00f;
+        x = (x | x << 4) & 0xc30c3;
+        (x | x << 2) & 0x249249
+    };
+    let q = p / cell;
+    spread(q.x as u32) | spread(q.y as u32) << 1 | spread(q.z as u32) << 2
+}
+
 /// The Morton code of `p` in cubes of `cell`: nearby points, nearby codes.
 fn morton(p: V3, cell: F) -> u64 {
     let spread = |x: u64| {
@@ -606,6 +661,49 @@ mod tests {
                 assert_eq!(s.flags & SEEN, 0);
             }
         }
+    }
+
+    #[test]
+    fn rays_in_packs_see_what_rays_one_by_one_do() {
+        // A sphere with hills, so that some of it hides and shadows the rest.
+        let (mut p, idx) = sphere(1.0, 60);
+        for q in &mut p {
+            *q *= 1.0 + 0.12 * (9.0 * q.x).sin() * (8.0 * q.y).cos() * (7.0 * q.z).sin();
+        }
+        let surface = Surface::new(p.clone(), idx).unwrap();
+        let normals: Vec<V3> = p.iter().map(|q| q.normalize()).collect();
+        let none = |_: u32| false;
+        let mut counts = [0; 2];
+        for (from, focal) in [(V3::new(3.0, 1.0, 0.5), 300.0), (V3::new(-1.5, 0.4, 0.2), 200.0), (V3::new(0.0, 80.0, 0.0), 9000.0)] {
+            let z = -from.normalize();
+            let x = z.cross(V3::new(0.1, 0.2, 1.0)).normalize();
+            let camera = View {
+                name: String::new(),
+                image: vec![],
+                width: 200,
+                height: 180,
+                valid: vec![],
+                position: from,
+                axes: super::super::M3::from_cols(x, z.cross(x), z).transpose(),
+                focal,
+                centre: [100.0, 90.0],
+                sun: V3::new(0.3, -0.8, 0.4).normalize(),
+                weight: 1.0,
+            };
+            for (k, s) in surface.sees(&p, &normals, &camera).iter().enumerate() {
+                if s.flags & 3 != 3 {
+                    assert_eq!(s.flags & (SEEN | LIT), 0);
+                    continue;
+                }
+                let (start, to) = (p[k] + normals[k] * surface.lift, from - p[k]);
+                let seen = !surface.bvh.blocked(start, to / to.length(), to.length(), &none);
+                let lit = normals[k].dot(camera.sun) > 0.0 && !surface.bvh.blocked(start, camera.sun, F::INFINITY, &none);
+                assert_eq!((s.flags & SEEN > 0, s.flags & LIT > 0), (seen, lit), "point {k} from {from:?}");
+                counts[0] += !seen as usize;
+                counts[1] += (!lit && normals[k].dot(camera.sun) > 0.0) as usize;
+            }
+        }
+        assert!(counts[0] > 20 && counts[1] > 20, "hidden, in shadow: {counts:?}");
     }
 
     #[test]
